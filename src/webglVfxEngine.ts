@@ -2,357 +2,606 @@ import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { GestureFrame, ThemeConfig, Vec2 } from './types';
-import { COMMON_VERT, FLARE_FRAG, PLASMA_FIRE_FRAG, STARBURST_FRAG, TRAIL_FRAG } from './shaders';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { GestureFrame, HandPoint, RobeastEvent, SummonStyle, SwordEvent, ThemeConfig, Vec2 } from './types';
+import {
+  BLADE_FRAG,
+  COMMON_VERT,
+  COMPOSITE_FRAG,
+  COMPOSITE_VERT,
+  FLARE_FRAG,
+  PLASMA_FIRE_FRAG,
+  SHOCK_FRAG,
+  SLASH_FRAG,
+  STARBURST_FRAG,
+  TRAIL_FRAG,
+} from './shaders';
+import { RibbonBatch, glowBlending, makeRibbonMaterial } from './vfx/ribbons';
+import { SparkSystem } from './vfx/particles';
+import { LionRig, buildMechaLion } from './vfx/lion';
+import { RobeastSystem } from './vfx/robeast';
 
-interface Spark {
-  x: number;
-  y: number;
-  px: number;
-  py: number;
-  vx: number;
-  vy: number;
-  life: number;
-  maxLife: number;
-}
-
-interface Shockwave {
-  mesh: THREE.Mesh;
-  life: number;
-  maxLife: number;
-  maxScale: number;
-}
+const TRAIL_BUF = 64;
+const TRAIL_OUT = 64;
+const TRAIL_LIFE = 0.22;
+const SHOCK_POOL = 8;
+const SLASH_POOL = 6;
+const LIGHTNING_SEGS = 140;
+const BLADE_GROW = 0.45;
+const FORM_COOL = 0.9;
+const DISMISS_TIME = 0.45;
+/** model units of the hilt/lion artwork that span wrist -> middle MCP (one refScale) */
+const MODEL_PALM = 52;
 
 interface TrailSample {
-  hilt: THREE.Vector3;
-  tip: THREE.Vector3;
+  ix: number; iy: number; iz: number;
+  tx: number; ty: number; tz: number;
   age: number;
 }
 
-const MAX_SPARKS = 260;
-const MAX_LIGHTNING_SEGS = 48;
-const TRAIL_SAMPLES = 16;
+interface ShockwaveSlot {
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+  life: number;
+  maxLife: number;
+  radius: number;
+  active: boolean;
+}
+
+interface SlashSlot {
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+  age: number;
+  maxLife: number;
+  headClock: number;
+  isUltimate: boolean;
+  active: boolean;
+}
+
+interface PendingShock {
+  delay: number;
+  x: number;
+  y: number;
+  radius: number;
+  color: THREE.Color;
+  life: number;
+  thick: number;
+  alpha: number;
+}
+
+interface SwordPose {
+  valid: boolean;
+  hx: number; hy: number;
+  tx: number; ty: number;
+  length: number;
+  ref: number;
+  x: THREE.Vector3;
+  y: THREE.Vector3;
+  z: THREE.Vector3;
+  q: THREE.Quaternion;
+}
+
+interface LionTrackState {
+  init: boolean;
+  jaw: number;
+  dirX: number;
+  dirY: number;
+  dirZ: number;
+}
+
+const num = (v: unknown, d: number): number => (typeof v === 'number' && isFinite(v) ? v : d);
+const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
+const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
+const easeOut3 = (t: number): number => 1 - Math.pow(1 - clamp01(t), 3);
+const expo = (dt: number, rate: number): number => 1 - Math.exp(-dt * rate);
+
+function mulberry(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
 export class WebGLVfxEngine {
   private renderer: THREE.WebGLRenderer;
-  private scene: THREE.Scene;
+  private scene = new THREE.Scene();
   private camera: THREE.PerspectiveCamera;
   private composer: EffectComposer;
   private bloomPass: UnrealBloomPass;
+  private compositePass: ShaderPass;
+  private cu: Record<string, THREE.IUniform>;
   private camZ = 800;
 
   private width = window.innerWidth;
   private height = window.innerHeight;
   private time = 0;
+  private realTime = 0;
+  private reducedMotion = false;
 
-  // Screen juice
-  private shakeIntensity = 0;
-  private flashIntensity = 0;
+  // video
+  private video: HTMLVideoElement | null = null;
+  private videoTex: THREE.VideoTexture | null = null;
+  private blankTex: THREE.DataTexture;
 
-  // Shaders & Meshes
+  // settings
+  private cinematic = false;
+  private lionsEnabled = true;
+
+  // screen juice (real time) and sequences (sim time)
+  private shake = 0;
+  private flash = 0;
+  private chroma = 0;
+  private speedlines = 0;
+  private hitStop = 0;
+  private readyPulse = 0;
+  private darkCur = 0;
+  private vignCur = 0;
+  private lightK = 0;
+  private centerK = 0;
+  private lightColor = new THREE.Color();
+  private streamMix = 0;
+
+  private fizzleT = -1;
+  private fizzleLevel = 0;
+  private fizzleX = 0;
+  private fizzleY = 0;
+  private lastChargeLevel = 0;
+
+  private formClock = 99;
+  private formSeen = false;
+  private formBurstDone = true;
+  private reveal = 0;
+  private heat = 0;
+  private dismissing = false;
+  private dismissClock = 0;
+  private prevWielding = false;
+
+  // theme cache
+  private themeId = '';
+  private themeKey = '';
+  private parallelK = 0;
+  private retro90s = 0;
+  private cCore = new THREE.Color();
+  private cMid = new THREE.Color();
+  private cOuter = new THREE.Color();
+  private cStream = new THREE.Color();
+  private cAccent = new THREE.Color();
+  private cLight = new THREE.Color();
+  private cLightning = new THREE.Color();
+
+  // scratch
+  private v1 = new THREE.Vector3();
+  private v2 = new THREE.Vector3();
+  private v3 = new THREE.Vector3();
+  private v4 = new THREE.Vector3();
+  private qa = new THREE.Quaternion();
+  private mA = new THREE.Matrix4();
+  private cA = new THREE.Color();
+  private cB = new THREE.Color();
+  private livePose: SwordPose = this.makePose();
+  private cachedPose: SwordPose = this.makePose();
+  private handX = new THREE.Vector3();
+  private handY = new THREE.Vector3();
+  private handZ = new THREE.Vector3();
+
+  // glow meshes
   private starburstMat: THREE.ShaderMaterial;
   private starburstMesh: THREE.Mesh;
-
   private streamMat: THREE.ShaderMaterial;
   private streamMesh: THREE.Mesh;
-
-  private bladeMat: THREE.ShaderMaterial;
-  private bladeMesh: THREE.Mesh;
-  private blade3DMesh: THREE.Mesh;
-  private blade3DMat: THREE.MeshStandardMaterial;
-  private swordGroup: THREE.Group;
-  private voltronHilt: THREE.Group;
-  private hesmanHilt: THREE.Group;
-  private hiltLight: THREE.PointLight;
-
-  // 3D Mecha Lion Gauntlets (Right = Red Lion, Left = Green Lion)
-  private lionsEnabled = true;
-  private redLion: { root: THREE.Group; jaw: THREE.Group };
-  private greenLion: { root: THREE.Group; jaw: THREE.Group };
-
   private tipFlareMat: THREE.ShaderMaterial;
   private tipFlareMesh: THREE.Mesh;
   private hiltFlareMat: THREE.ShaderMaterial;
   private hiltFlareMesh: THREE.Mesh;
 
-  // GPU Streaking Sparks
-  private sparks: Spark[] = [];
-  private sparkPositions: Float32Array;
-  private sparkGeo: THREE.BufferGeometry;
-  private sparkMat: THREE.LineBasicMaterial;
-  private sparkLines: THREE.LineSegments;
+  // sword
+  private swordGroup = new THREE.Group();
+  private hiltRoot = new THREE.Group();
+  private voltronHilt: THREE.Group;
+  private hesmanHilt: THREE.Group;
+  private voltronGuard!: THREE.Mesh;
+  private voltronTrim!: THREE.Mesh;
+  private voltronWings: THREE.Mesh[] = [];
+  private voltronParallelFins: THREE.Mesh[] = [];
+  private voltronGemMat!: THREE.MeshBasicMaterial;
+  private hesmanGemMat!: THREE.MeshBasicMaterial;
+  private hesmanGemBase = new THREE.Color(4.5, 0.32, 0.6);
+  private bladeVoltronGeo: THREE.BufferGeometry;
+  private bladeHesmanGeo: THREE.BufferGeometry;
+  private bladeSolid: THREE.Mesh;
+  private bladeSolidMat: THREE.MeshStandardMaterial;
+  private bladeGlow: THREE.Mesh;
+  private bladeMat: THREE.ShaderMaterial;
+  private energyLight: THREE.PointLight;
 
-  // Branching Lightning
-  private lightningPositions: Float32Array;
-  private lightningGeo: THREE.BufferGeometry;
-  private lightningMat: THREE.LineBasicMaterial;
-  private lightningLines: THREE.LineSegments;
+  // lions
+  private redLion: LionRig;
+  private greenLion: LionRig;
+  private smoothLionScale = 0;
+  private redLionState: LionTrackState = { init: false, jaw: 0, dirX: 0, dirY: 1, dirZ: 0 };
+  private greenLionState: LionTrackState = { init: false, jaw: 0, dirX: 0, dirY: 1, dirZ: 0 };
 
-  // 3D Slash Ribbon Trail
-  private trail: TrailSample[] = [];
-  private trailPositions: Float32Array;
+  // particles / ribbons
+  private sparkBatch: RibbonBatch;
+  private sparkMat: THREE.ShaderMaterial;
+  private sparks: SparkSystem;
+  private boltBatch: RibbonBatch;
+  private boltMat: THREE.ShaderMaterial;
+  private boltSeed = 1;
+  private boltTimer = 0;
+
+  // trail
+  private trailBuf: TrailSample[] = [];
+  private trailHead = 0;
+  private trailCount = 0;
   private trailGeo: THREE.BufferGeometry;
+  private trailPos: Float32Array;
+  private trailUv: Float32Array;
   private trailMat: THREE.ShaderMaterial;
   private trailMesh: THREE.Mesh;
+  private trailK = 0;
+  private trailTmp = new Float32Array(7 * 4);
+  private lastTrailAngle = 0;
+  private lastTrailHx = 0;
+  private lastTrailHy = 0;
+  private lastTrailTotal = 0;
+  private lastTrailInnerFrac = 0.5;
+  private lastTrailZ = 0;
+  private hasLastTrail = false;
 
-  // Shockwaves
-  private shockwaves: Shockwave[] = [];
-  private shockwaveGeo: THREE.RingGeometry;
+  private shocks: ShockwaveSlot[] = [];
+  private slashes: SlashSlot[] = [];
+  private pendingShocks: PendingShock[] = [];
+  private tipWavePending = false;
 
-  // Fullscreen flash quad
-  private flashMesh: THREE.Mesh;
-  private flashMat: THREE.MeshBasicMaterial;
+  // ultimate screen-splitting plasma pillar & cross glow
+  private ultBeamMat: THREE.ShaderMaterial;
+  private ultBeamMesh: THREE.Mesh;
+  private ultBeamActive = false;
+  private ultBeamAge = 0;
+  private ultBeamLife = 0.9;
+  private ultBeamBaseWidth = 100;
+  private crossGlowActive = false;
+  private crossGlowAge = 0;
+  private crossGlowX = 0;
+  private crossGlowY = 0;
+
+  // robeast mini-game
+  private robeasts: RobeastSystem;
+  private robeastEnabled = false;
+  private robeastOnEvent: ((ev: RobeastEvent) => void) | undefined;
+  private prevTipScreen: Vec2 | null = null;
+  private prevHiltScreen: Vec2 | null = null;
+  private frameSlashKind: 'NONE' | 'HEAVY' | 'ULTIMATE' = 'NONE';
+
+  // finger occlusion mask
+  private maskCanvas: HTMLCanvasElement;
+  private maskCtx: CanvasRenderingContext2D | null;
+  private maskTex: THREE.CanvasTexture;
+  private maskWasOn = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: false,
+      alpha: false,
       powerPreference: 'high-performance',
     });
-    this.renderer.setClearColor(0x000000, 1);
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
+    this.renderer.setClearColor(0x000000, 0);
+    this.renderer.autoClear = true;
 
-    this.scene = new THREE.Scene();
+    try {
+      this.reducedMotion = !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    } catch {
+      this.reducedMotion = false;
+    }
 
-    // True 3D Perspective Camera with standard right-handed axes (+X right, +Y up, +Z toward viewer)
     this.camera = new THREE.PerspectiveCamera(45, this.width / this.height, 1, 5000);
     this.camera.up.set(0, 1, 0);
 
-    // Post-processing with Real HDR UnrealBloomPass
-    this.composer = new EffectComposer(this.renderer);
+    // image based lighting so metal reads as metal
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.45;
+    pmrem.dispose();
+
+    this.scene.add(new THREE.AmbientLight(0x8a9ac0, 0.5));
+    const key = new THREE.DirectionalLight(0xffffff, 1.3);
+    key.position.set(-200, 300, 500);
+    this.scene.add(key);
+    // decay 0: physical inverse-square made the old hilt light useless at pixel units
+    this.energyLight = new THREE.PointLight(0xffaa44, 0, 800, 0);
+    this.scene.add(this.energyLight);
+
+    // HDR multisampled VFX buffer with transparent background
+    const samples = Math.min(this.renderer.capabilities.maxSamples, 4);
+    const rt = new THREE.WebGLRenderTarget(this.width, this.height, {
+      type: THREE.HalfFloatType,
+      samples,
+    });
+    this.composer = new EffectComposer(this.renderer, rt);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(this.width, this.height),
-      0.52, // crisp cinematic bloom, no whiteout
-      0.42, // tight glow radius
-      0.62  // only white-hot cores bloom
-    );
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(this.width, this.height), 0.2, 0.3, 1.0);
+    // bloom must add light only, never alpha, or the video would darken around glows
+    const bm = this.bloomPass.blendMaterial;
+    bm.blending = THREE.CustomBlending;
+    bm.blendEquation = THREE.AddEquation;
+    bm.blendSrc = THREE.OneFactor;
+    bm.blendDst = THREE.OneFactor;
+    bm.blendEquationAlpha = THREE.AddEquation;
+    bm.blendSrcAlpha = THREE.ZeroFactor;
+    bm.blendDstAlpha = THREE.OneFactor;
     this.composer.addPass(this.bloomPass);
 
-    // Lighting for 3D Metallic Hilt
-    const ambient = new THREE.AmbientLight(0x405070, 1.5);
-    this.scene.add(ambient);
-    const dirLight = new THREE.DirectionalLight(0xffffff, 2.5);
-    dirLight.position.set(100, -200, 300);
-    this.scene.add(dirLight);
+    // finger mask
+    this.maskCanvas = document.createElement('canvas');
+    this.maskCanvas.width = 64;
+    this.maskCanvas.height = 64;
+    this.maskCtx = this.maskCanvas.getContext('2d');
+    this.maskTex = new THREE.CanvasTexture(this.maskCanvas);
+    this.maskTex.minFilter = THREE.LinearFilter;
+    this.maskTex.magFilter = THREE.LinearFilter;
+    this.maskTex.generateMipmaps = false;
 
-    // 1. Starburst Explosion Mesh (Ref Image 3)
-    this.starburstMat = new THREE.ShaderMaterial({
-      vertexShader: COMMON_VERT,
-      fragmentShader: STARBURST_FRAG,
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      uniforms: {
-        uTime: { value: 0 },
-        uCoreColor: { value: new THREE.Color('#ffffff') },
-        uRayColor: { value: new THREE.Color('#ffcf6b') },
-        uOuterColor: { value: new THREE.Color('#ff5500') },
-        uIntensity: { value: 1.0 },
-      },
+    this.blankTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+    this.blankTex.needsUpdate = true;
+
+    this.cu = {
+      tDiffuse: { value: null },
+      tVideo: { value: this.blankTex },
+      tMask: { value: this.maskTex },
+      uRes: { value: new THREE.Vector2(this.width, this.height) },
+      uVideoScale: { value: new THREE.Vector2(1, 1) },
+      uHasVideo: { value: 0 },
+      uMaskOn: { value: 0 },
+      uShake: { value: new THREE.Vector2() },
+      uChroma: { value: 0 },
+      uFlash: { value: 0 },
+      uDarken: { value: 0 },
+      uVignette: { value: 0 },
+      uLightColor: { value: new THREE.Color() },
+      uHilt: { value: new THREE.Vector2() },
+      uTip: { value: new THREE.Vector2() },
+      uLineK: { value: 0 },
+      uLineR: { value: 100 },
+      uCenter: { value: new THREE.Vector2() },
+      uCenterK: { value: 0 },
+      uCenterR: { value: 100 },
+      uExposure: { value: 1.15 },
+      uTime: { value: 0 },
+      uSpeedlines: { value: 0 },
+      uThemeColor: { value: new THREE.Color('#ffbe44') },
+      uRetro90s: { value: 0 },
+    };
+    this.compositePass = new ShaderPass(
+      new THREE.ShaderMaterial({
+        uniforms: this.cu,
+        vertexShader: COMPOSITE_VERT,
+        fragmentShader: COMPOSITE_FRAG,
+        depthTest: false,
+        depthWrite: false,
+      })
+    );
+    this.composer.addPass(this.compositePass);
+
+    // ---- glow meshes ----
+    const glow = (frag: string, uniforms: Record<string, THREE.IUniform>): THREE.ShaderMaterial => {
+      const m = new THREE.ShaderMaterial({ vertexShader: COMMON_VERT, fragmentShader: frag, side: THREE.DoubleSide, uniforms });
+      glowBlending(m);
+      return m;
+    };
+    const plane = new THREE.PlaneGeometry(1, 1);
+
+    this.starburstMat = glow(STARBURST_FRAG, {
+      uTime: { value: 0 },
+      uCoreColor: { value: new THREE.Color('#ffffff') },
+      uRayColor: { value: new THREE.Color('#ffcf6b') },
+      uOuterColor: { value: new THREE.Color('#ff5500') },
+      uIntensity: { value: 1 },
     });
-    this.starburstMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.starburstMat);
+    this.starburstMesh = new THREE.Mesh(plane, this.starburstMat);
+    this.starburstMesh.renderOrder = 20;
     this.starburstMesh.visible = false;
     this.scene.add(this.starburstMesh);
 
-    // 2. Molten Plasma Stream Mesh (Ref Images 1, 4, 5)
-    this.streamMat = new THREE.ShaderMaterial({
-      vertexShader: COMMON_VERT,
-      fragmentShader: PLASMA_FIRE_FRAG,
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      uniforms: {
-        uTime: { value: 0 },
-        uCoreColor: { value: new THREE.Color('#ffffff') },
-        uMidColor: { value: new THREE.Color('#ff94d2') },
-        uOuterColor: { value: new THREE.Color('#ff4500') },
-        uIntensity: { value: 1.4 },
-        uTaper: { value: 0.0 },
-        uTurbulence: { value: 0.65 },
-      },
+    this.streamMat = glow(PLASMA_FIRE_FRAG, {
+      uTime: { value: 0 },
+      uCoreColor: { value: new THREE.Color('#ffffff') },
+      uMidColor: { value: new THREE.Color('#ff94d2') },
+      uOuterColor: { value: new THREE.Color('#ff4500') },
+      uIntensity: { value: 1.4 },
+      uTaper: { value: 0 },
+      uTurbulence: { value: 0.65 },
     });
     const streamGeo = new THREE.PlaneGeometry(1, 1, 24, 1);
-    streamGeo.translate(0.5, 0, 0); // origin at hilt end
+    streamGeo.translate(0.5, 0, 0);
     this.streamMesh = new THREE.Mesh(streamGeo, this.streamMat);
+    this.streamMesh.renderOrder = 21;
     this.streamMesh.visible = false;
     this.scene.add(this.streamMesh);
 
-    // 3. 3D Sword Group (Razor-Sharp Plasma Blade + 3D Metallic Hilt)
-    this.swordGroup = new THREE.Group();
-    this.swordGroup.visible = false;
-    this.scene.add(this.swordGroup);
-
-    this.bladeMat = new THREE.ShaderMaterial({
-      vertexShader: COMMON_VERT,
-      fragmentShader: PLASMA_FIRE_FRAG,
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      uniforms: {
-        uTime: { value: 0 },
-        uCoreColor: { value: new THREE.Color('#ffffff') },
-        uMidColor: { value: new THREE.Color('#ffcf6b') },
-        uOuterColor: { value: new THREE.Color('#ff5500') },
-        uIntensity: { value: 1.65 },
-        uTaper: { value: 1.0 },
-        uTurbulence: { value: 0.32 },
-      },
+    const flareU = (): Record<string, THREE.IUniform> => ({
+      uTime: { value: 0 },
+      uTint: { value: new THREE.Color('#ffcf6b') },
+      uIntensity: { value: 1.2 },
     });
-    // 3D Diamond-Bevel Metallic Core Blade (true 3D volume that catches light as you twist wrist!)
-    this.blade3DMat = new THREE.MeshStandardMaterial({
-      color: 0xdbe6f5,
-      emissive: 0xff8822,
-      emissiveIntensity: 0.45,
-      metalness: 0.92,
-      roughness: 0.16,
-      flatShading: true,
-    });
-    this.blade3DMesh = new THREE.Mesh(this.build3DDiamondBladeGeo(), this.blade3DMat);
-    this.blade3DMesh.position.set(36, 0, 0);
-    this.swordGroup.add(this.blade3DMesh);
-
-    const bladeGeo = new THREE.PlaneGeometry(1, 1, 20, 1);
-    bladeGeo.translate(0.5, 0, 0);
-    this.bladeMesh = new THREE.Mesh(bladeGeo, this.bladeMat);
-    this.bladeMesh.position.set(36, 0, 0); // Plasma fire aura wrapping around the 3D blade
-    this.swordGroup.add(this.bladeMesh);
-
-    this.voltronHilt = this.buildVoltronHilt();
-    this.voltronHilt.position.set(0, 0, 0);
-    this.swordGroup.add(this.voltronHilt);
-
-    this.hesmanHilt = this.buildHesmanHilt();
-    this.hesmanHilt.position.set(0, 0, 0);
-    this.hesmanHilt.visible = false;
-    this.swordGroup.add(this.hesmanHilt);
-
-    this.hiltLight = new THREE.PointLight(0xffaa44, 4, 260);
-    this.hiltLight.position.set(16, 0, 40);
-    this.swordGroup.add(this.hiltLight);
-
-    // 3b. 3D Mecha Lion Heads (Right Hand = Red Lion, Left Hand = Green Lion)
-    this.redLion = this.buildMechaLionHead(0xd91e18, 0xb8c4d4, new THREE.Color(3.0, 2.2, 0.3));
-    this.redLion.root.visible = false;
-    this.scene.add(this.redLion.root);
-
-    this.greenLion = this.buildMechaLionHead(0x16a34a, 0xb8c4d4, new THREE.Color(2.6, 2.8, 0.4));
-    this.greenLion.root.visible = false;
-    this.scene.add(this.greenLion.root);
-
-    // 4. Hollywood Anamorphic Star Flares (Tip & Hilt — Ref Images 1 & 2)
-    this.tipFlareMat = new THREE.ShaderMaterial({
-      vertexShader: COMMON_VERT,
-      fragmentShader: FLARE_FRAG,
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      uniforms: {
-        uTime: { value: 0 },
-        uTint: { value: new THREE.Color('#ffcf6b') },
-        uIntensity: { value: 1.3 },
-      },
-    });
-    this.tipFlareMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.tipFlareMat);
-    this.tipFlareMesh.position.z = 30;
+    this.tipFlareMat = glow(FLARE_FRAG, flareU());
+    this.tipFlareMesh = new THREE.Mesh(plane, this.tipFlareMat);
+    this.tipFlareMesh.renderOrder = 30;
     this.tipFlareMesh.visible = false;
     this.scene.add(this.tipFlareMesh);
-
-    this.hiltFlareMat = this.tipFlareMat.clone();
-    this.hiltFlareMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.hiltFlareMat);
-    this.hiltFlareMesh.position.z = 30;
+    this.hiltFlareMat = glow(FLARE_FRAG, flareU());
+    this.hiltFlareMesh = new THREE.Mesh(plane, this.hiltFlareMat);
+    this.hiltFlareMesh.renderOrder = 30;
     this.hiltFlareMesh.visible = false;
     this.scene.add(this.hiltFlareMesh);
 
-    // 5. GPU Hot Streaking Sparks
-    this.sparkPositions = new Float32Array(MAX_SPARKS * 2 * 3);
-    this.sparkGeo = new THREE.BufferGeometry();
-    this.sparkGeo.setAttribute('position', new THREE.BufferAttribute(this.sparkPositions, 3));
-    this.sparkMat = new THREE.LineBasicMaterial({
-      color: new THREE.Color(2.5, 1.8, 0.9), // HDR color triggers bloom!
-      transparent: true,
-      opacity: 0.95,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    this.sparkLines = new THREE.LineSegments(this.sparkGeo, this.sparkMat);
-    this.sparkLines.position.z = 25;
-    this.scene.add(this.sparkLines);
+    // ---- sword ----
+    this.swordGroup.visible = false;
+    this.scene.add(this.swordGroup);
+    this.swordGroup.add(this.hiltRoot);
+    this.voltronHilt = this.buildVoltronHilt();
+    this.hesmanHilt = this.buildHesmanHilt();
+    this.hesmanHilt.visible = false;
+    this.hiltRoot.add(this.voltronHilt, this.hesmanHilt);
 
-    // 6. Branching Electric Lightning
-    this.lightningPositions = new Float32Array(MAX_LIGHTNING_SEGS * 2 * 3);
-    this.lightningGeo = new THREE.BufferGeometry();
-    this.lightningGeo.setAttribute('position', new THREE.BufferAttribute(this.lightningPositions, 3));
-    this.lightningMat = new THREE.LineBasicMaterial({
-      color: new THREE.Color(1.4, 2.6, 3.5), // Electric cyan-white HDR
-      transparent: true,
-      opacity: 0.95,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
+    this.bladeSolidMat = new THREE.MeshStandardMaterial({
+      color: 0x8d9bb0,
+      emissive: 0xff9a33,
+      emissiveIntensity: 1,
+      metalness: 0.9,
+      roughness: 0.22,
+      flatShading: true,
     });
-    this.lightningLines = new THREE.LineSegments(this.lightningGeo, this.lightningMat);
-    this.lightningLines.position.z = 22;
-    this.scene.add(this.lightningLines);
+    this.bladeVoltronGeo = this.buildBladeGeo([
+      [0.0, 0.37], [0.05, 0.5], [0.87, 0.5], [1.0, 0.0],
+    ]);
+    this.bladeHesmanGeo = this.buildBladeGeo([
+      [0.0, 0.35], [0.06, 0.5], [0.78, 0.46], [1.0, 0.0],
+    ]);
+    this.bladeSolid = new THREE.Mesh(this.bladeVoltronGeo, this.bladeSolidMat);
+    this.swordGroup.add(this.bladeSolid);
 
-    // 7. 3D Slash Ribbon Trail
-    this.trailPositions = new Float32Array(TRAIL_SAMPLES * 2 * 3);
-    const trailUvs = new Float32Array(TRAIL_SAMPLES * 2 * 2);
-    const trailIndices: number[] = [];
-    for (let i = 0; i < TRAIL_SAMPLES; i++) {
-      const u = i / (TRAIL_SAMPLES - 1);
-      trailUvs[i * 4 + 0] = u;
-      trailUvs[i * 4 + 1] = 0;
-      trailUvs[i * 4 + 2] = u;
-      trailUvs[i * 4 + 3] = 1;
-      if (i < TRAIL_SAMPLES - 1) {
-        const a = i * 2;
-        const b = a + 1;
-        const c = a + 2;
-        const d = a + 3;
-        trailIndices.push(a, b, c, b, d, c);
-      }
+    this.bladeMat = glow(BLADE_FRAG, {
+      uTime: { value: 0 },
+      uCoreColor: { value: new THREE.Color('#ffffff') },
+      uMidColor: { value: new THREE.Color('#ffcf6b') },
+      uOuterColor: { value: new THREE.Color('#ff5500') },
+      uIntensity: { value: 1.2 },
+      uHeat: { value: 0 },
+      uBladeFrac: { value: 0.34 },
+      uFlicker: { value: 1 },
+      uSlimTip: { value: 0 },
+    });
+    const bladeGlowGeo = new THREE.PlaneGeometry(1, 1);
+    bladeGlowGeo.translate(0.5, 0, 0);
+    this.bladeGlow = new THREE.Mesh(bladeGlowGeo, this.bladeMat);
+    this.bladeGlow.renderOrder = 25;
+    this.swordGroup.add(this.bladeGlow);
+
+    // ---- lions ----
+    this.redLion = buildMechaLion(0xd8201a, 0xf2b432, new THREE.Color(1.9, 1.2, 0.08));
+    this.greenLion = buildMechaLion(0x1aa34a, 0xf2b432, new THREE.Color(1.6, 1.9, 0.1));
+    this.redLion.root.visible = false;
+    this.greenLion.root.visible = false;
+    this.scene.add(this.redLion.root, this.greenLion.root);
+
+    // ---- sparks and lightning as thick ribbons ----
+    this.sparkMat = makeRibbonMaterial(2.6);
+    this.sparkBatch = new RibbonBatch(700, this.sparkMat);
+    this.sparkBatch.mesh.renderOrder = 28;
+    this.scene.add(this.sparkBatch.mesh);
+    this.sparks = new SparkSystem(this.sparkBatch);
+
+    this.boltMat = makeRibbonMaterial(2.4);
+    this.boltBatch = new RibbonBatch(LIGHTNING_SEGS, this.boltMat);
+    this.boltBatch.mesh.renderOrder = 29;
+    this.scene.add(this.boltBatch.mesh);
+
+    // ---- slash trail ----
+    for (let i = 0; i < TRAIL_BUF; i++) {
+      this.trailBuf.push({ ix: 0, iy: 0, iz: 0, tx: 0, ty: 0, tz: 0, age: 0 });
+    }
+    this.trailPos = new Float32Array(TRAIL_OUT * 2 * 3);
+    this.trailUv = new Float32Array(TRAIL_OUT * 2 * 2);
+    const tIdx: number[] = [];
+    for (let i = 0; i < TRAIL_OUT - 1; i++) {
+      const a = i * 2;
+      tIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
     }
     this.trailGeo = new THREE.BufferGeometry();
-    this.trailGeo.setAttribute('position', new THREE.BufferAttribute(this.trailPositions, 3));
-    this.trailGeo.setAttribute('uv', new THREE.BufferAttribute(trailUvs, 2));
-    this.trailGeo.setIndex(trailIndices);
-    this.trailMat = new THREE.ShaderMaterial({
-      vertexShader: COMMON_VERT,
-      fragmentShader: TRAIL_FRAG,
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      uniforms: {
-        uPrimary: { value: new THREE.Color('#ffcf6b') },
-        uSecondary: { value: new THREE.Color('#ff4500') },
-        uOpacity: { value: 0.85 },
-      },
+    const tp = new THREE.BufferAttribute(this.trailPos, 3);
+    const tu = new THREE.BufferAttribute(this.trailUv, 2);
+    tp.setUsage(THREE.DynamicDrawUsage);
+    tu.setUsage(THREE.DynamicDrawUsage);
+    this.trailGeo.setAttribute('position', tp);
+    this.trailGeo.setAttribute('uv', tu);
+    this.trailGeo.setIndex(tIdx);
+    this.trailMat = glow(TRAIL_FRAG, {
+      uPrimary: { value: new THREE.Color('#ffcf6b') },
+      uSecondary: { value: new THREE.Color('#ff4500') },
+      uOpacity: { value: 1 },
     });
     this.trailMesh = new THREE.Mesh(this.trailGeo, this.trailMat);
-    this.trailMesh.position.z = 5;
+    this.trailMesh.frustumCulled = false;
+    this.trailMesh.renderOrder = 15;
     this.trailMesh.visible = false;
     this.scene.add(this.trailMesh);
 
-    // 8. Shockwave geometry (razor thin ring) & Screen Flash quad
-    this.shockwaveGeo = new THREE.RingGeometry(0.95, 1.0, 64);
-    this.flashMat = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
+    // ---- shockwave and slash-mark pools (preallocated, no per-event allocation) ----
+    for (let i = 0; i < SHOCK_POOL; i++) {
+      const mat = glow(SHOCK_FRAG, {
+        uProgress: { value: 0 },
+        uAlpha: { value: 1 },
+        uThick: { value: 0.1 },
+        uColor: { value: new THREE.Color('#ffffff') },
+      });
+      const mesh = new THREE.Mesh(plane, mat);
+      mesh.renderOrder = 32;
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.shocks.push({ mesh, mat, life: 0, maxLife: 1, radius: 100, active: false });
+    }
+    for (let i = 0; i < SLASH_POOL; i++) {
+      const mat = glow(SLASH_FRAG, {
+        uProgress: { value: 0 },
+        uHead: { value: 0 },
+        uPower: { value: 1 },
+        uHold: { value: 0 },
+        uCoreColor: { value: new THREE.Color('#ffffff') },
+        uMidColor: { value: new THREE.Color('#ffcf6b') },
+        uOuterColor: { value: new THREE.Color('#ff5500') },
+      });
+      const mesh = new THREE.Mesh(plane, mat);
+      mesh.renderOrder = 31;
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.slashes.push({ mesh, mat, age: 0, maxLife: 0.6, headClock: 0, isUltimate: false, active: false });
+    }
+
+    // ---- ultimate screen-splitting plasma pillar ----
+    this.ultBeamMat = glow(PLASMA_FIRE_FRAG, {
+      uTime: { value: 0 },
+      uCoreColor: { value: new THREE.Color('#ffffff') },
+      uMidColor: { value: new THREE.Color('#ffcf6b') },
+      uOuterColor: { value: new THREE.Color('#ff5500') },
+      uIntensity: { value: 1.8 },
+      uTaper: { value: 0.15 },
+      uTurbulence: { value: 0.9 },
     });
-    this.flashMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.flashMat);
-    this.flashMesh.position.z = 100;
-    this.scene.add(this.flashMesh);
+    const ultBeamGeo = new THREE.PlaneGeometry(1, 1, 32, 1);
+    this.ultBeamMesh = new THREE.Mesh(ultBeamGeo, this.ultBeamMat);
+    this.ultBeamMesh.renderOrder = 30;
+    this.ultBeamMesh.visible = false;
+    this.scene.add(this.ultBeamMesh);
+
+    // ---- robeast mini-game ----
+    this.robeasts = new RobeastSystem();
+    this.scene.add(this.robeasts.group);
 
     this.resize(window.innerWidth, window.innerHeight);
+  }
+
+  // ------------------------------------------------------------------ public API
+
+  public setVideo(video: HTMLVideoElement): void {
+    this.video = video;
+    if (this.videoTex) this.videoTex.dispose();
+    const tex = new THREE.VideoTexture(video);
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    this.videoTex = tex;
+    this.cu.tVideo.value = tex;
+  }
+
+  public setCinematic(enabled: boolean): void {
+    this.cinematic = enabled;
   }
 
   public setLionsEnabled(enabled: boolean): void {
@@ -360,778 +609,1729 @@ export class WebGLVfxEngine {
     if (!enabled) {
       this.redLion.root.visible = false;
       this.greenLion.root.visible = false;
+      this.redLionState.init = false;
+      this.greenLionState.init = false;
+      this.smoothLionScale = 0;
     }
   }
 
-  /** Builds a 3D Voltron Mecha Lion Head Gauntlet (snout faces +X, top is +Y, sides +-Z) */
-  private buildMechaLionHead(
-    armorHex: number,
-    silverHex: number,
-    eyeHdrColor: THREE.Color
-  ): { root: THREE.Group; jaw: THREE.Group } {
-    const root = new THREE.Group();
-
-    const armorMat = new THREE.MeshStandardMaterial({
-      color: armorHex,
-      emissive: armorHex,
-      emissiveIntensity: 0.38,
-      metalness: 0.78,
-      roughness: 0.22,
-      flatShading: true,
-    });
-    const silverMat = new THREE.MeshStandardMaterial({
-      color: silverHex,
-      emissive: 0x223044,
-      emissiveIntensity: 0.55,
-      metalness: 0.88,
-      roughness: 0.18,
-      flatShading: true,
-    });
-    const eyeMat = new THREE.MeshBasicMaterial({ color: eyeHdrColor });
-    const fangMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-
-    // Main cranium / helmet
-    const head = new THREE.Mesh(new THREE.BoxGeometry(58, 46, 52), armorMat);
-    head.position.set(-10, 6, 0);
-    root.add(head);
-
-    // Upper snout / muzzle extending forward (+X)
-    const snout = new THREE.Mesh(new THREE.BoxGeometry(44, 24, 38), silverMat);
-    snout.position.set(28, 4, 0);
-    root.add(snout);
-
-    // Nose bridge ridge
-    const nose = new THREE.Mesh(new THREE.BoxGeometry(22, 10, 18), armorMat);
-    nose.position.set(42, 14, 0);
-    root.add(nose);
-
-    // Glowing HDR Mecha Eyes (left & right)
-    const eyeGeo = new THREE.BoxGeometry(14, 7, 6);
-    const eyeL = new THREE.Mesh(eyeGeo, eyeMat);
-    eyeL.position.set(16, 16, 20);
-    eyeL.rotation.z = -0.22;
-    root.add(eyeL);
-
-    const eyeR = new THREE.Mesh(eyeGeo, eyeMat);
-    eyeR.position.set(16, 16, -20);
-    eyeR.rotation.z = -0.22;
-    root.add(eyeR);
-
-    // Pointed Mecha Ears
-    const earGeo = new THREE.ConeGeometry(10, 24, 4);
-    const earL = new THREE.Mesh(earGeo, armorMat);
-    earL.position.set(-16, 36, 20);
-    earL.rotation.z = 0.25;
-    root.add(earL);
-
-    const earR = new THREE.Mesh(earGeo, armorMat);
-    earR.position.set(-16, 36, -20);
-    earR.rotation.z = 0.25;
-    root.add(earR);
-
-    // Swept Mane Armor Plates (radial collar behind head)
-    for (let i = 0; i < 6; i++) {
-      const ang = (i / 6) * Math.PI * 2;
-      const spike = new THREE.Mesh(new THREE.ConeGeometry(11, 32, 4), armorMat);
-      spike.position.set(-34, Math.cos(ang) * 28, Math.sin(ang) * 28);
-      spike.rotation.z = Math.PI * 0.65;
-      spike.rotation.x = ang;
-      root.add(spike);
+  public setRobeastMode(enabled: boolean, onEvent?: (ev: RobeastEvent) => void): void {
+    const wasEnabled = this.robeastEnabled;
+    this.robeastEnabled = enabled;
+    this.robeastOnEvent = enabled ? onEvent : undefined;
+    if (!enabled) {
+      this.robeasts.setVisible(false);
+      this.robeasts.reset();
+      this.prevTipScreen = null;
+      this.prevHiltScreen = null;
+    } else if (!wasEnabled) {
+      this.robeasts.reset();
+      this.prevTipScreen = null;
+      this.prevHiltScreen = null;
     }
-
-    // Upper Fangs
-    const fangGeo = new THREE.ConeGeometry(3.5, 13, 4);
-    const uFangL = new THREE.Mesh(fangGeo, fangMat);
-    uFangL.position.set(42, -10, 13);
-    uFangL.rotation.z = Math.PI;
-    root.add(uFangL);
-
-    const uFangR = new THREE.Mesh(fangGeo, fangMat);
-    uFangR.position.set(42, -10, -13);
-    uFangR.rotation.z = Math.PI;
-    root.add(uFangR);
-
-    // Articulated Lower Jaw (pivots open when roaring / firing plasma!)
-    const jaw = new THREE.Group();
-    jaw.position.set(6, -12, 0);
-    const lowerJawMesh = new THREE.Mesh(new THREE.BoxGeometry(40, 13, 34), silverMat);
-    lowerJawMesh.position.set(18, -4, 0);
-    jaw.add(lowerJawMesh);
-
-    const lFangL = new THREE.Mesh(fangGeo, fangMat);
-    lFangL.position.set(34, 4, 11);
-    jaw.add(lFangL);
-
-    const lFangR = new THREE.Mesh(fangGeo, fangMat);
-    lFangR.position.set(34, 4, -11);
-    jaw.add(lFangR);
-
-    root.add(jaw);
-
-    return { root, jaw };
-  }
-
-  /** Builds a true 3D Voltron/Hesman Greatsword Blade with ricasso energy notches & diamond bevels */
-  private build3DDiamondBladeGeo(): THREE.BufferGeometry {
-    // 4-ring sculpted greatsword silhouette:
-    // Ring 0 (x=0.00): narrow ricasso base inside guard
-    // Ring 1 (x=0.14): flared heroic greatsword shoulder (distinct Voltron/Hesman notch!)
-    // Ring 2 (x=0.80): sleek tapered upper blade
-    // Tip   (x=1.00): long razor spear-point
-    const vertices = new Float32Array([
-      // 0..3: Ricasso base (x=0)
-      0.00,  0.32,  0.00,
-      0.00,  0.00,  0.22,
-      0.00, -0.32,  0.00,
-      0.00,  0.00, -0.22,
-      // 4..7: Flared greatsword shoulder (x=0.14)
-      0.14,  0.54,  0.00,
-      0.14,  0.00,  0.28,
-      0.14, -0.54,  0.00,
-      0.14,  0.00, -0.28,
-      // 8..11: Upper blade (x=0.80)
-      0.80,  0.40,  0.00,
-      0.80,  0.00,  0.20,
-      0.80, -0.40,  0.00,
-      0.80,  0.00, -0.20,
-      // 12: Razor tip (x=1.0)
-      1.00,  0.00,  0.00,
-    ]);
-
-    const indices = [
-      // Ring 0 -> Ring 1
-      0, 1, 5,  0, 5, 4,
-      1, 2, 6,  1, 6, 5,
-      2, 3, 7,  2, 7, 6,
-      3, 0, 4,  3, 4, 7,
-      // Ring 1 -> Ring 2
-      4, 5, 9,  4, 9, 8,
-      5, 6, 10, 5, 10, 9,
-      6, 7, 11, 6, 11, 10,
-      7, 4, 8,  7, 8, 11,
-      // Ring 2 -> Tip 12
-      8, 9, 12,
-      9, 10, 12,
-      10, 11, 12,
-      11, 8, 12,
-    ];
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
-    geo.setIndex(indices);
-    geo.computeVertexNormals();
-    return geo;
-  }
-
-  /** Voltron Black Lion sleek angular dark-steel & blazing-orange mecha hilt */
-  private buildVoltronHilt(): THREE.Group {
-    const group = new THREE.Group();
-
-    const steelMat = new THREE.MeshStandardMaterial({
-      color: 0x475569,
-      emissive: 0x162032,
-      emissiveIntensity: 0.9,
-      metalness: 0.9,
-      roughness: 0.18,
-    });
-    const orangeTrimMat = new THREE.MeshStandardMaterial({
-      color: 0xff8822,
-      emissive: 0xff4400,
-      emissiveIntensity: 1.3,
-      metalness: 0.7,
-      roughness: 0.2,
-    });
-    const cyanGemMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(0.5, 2.4, 3.0),
-    });
-
-    const grip = new THREE.Mesh(new THREE.CylinderGeometry(7, 8, 84, 12), steelMat);
-    grip.rotation.z = Math.PI / 2;
-    grip.position.x = -6;
-    group.add(grip);
-
-    const pommel = new THREE.Mesh(new THREE.OctahedronGeometry(12, 0), orangeTrimMat);
-    pommel.position.x = -52;
-    group.add(pommel);
-
-    // Sleek angular V-guard
-    const guardCore = new THREE.Mesh(new THREE.BoxGeometry(20, 104, 16), steelMat);
-    guardCore.position.x = 36;
-    group.add(guardCore);
-
-    const trim = new THREE.Mesh(new THREE.BoxGeometry(23, 88, 18), orangeTrimMat);
-    trim.position.x = 37;
-    group.add(trim);
-
-    const gem = new THREE.Mesh(new THREE.OctahedronGeometry(10, 1), cyanGemMat);
-    gem.position.set(38, 0, 12);
-    group.add(gem);
-
-    return group;
-  }
-
-  /** Dũng Sĩ Hesman (Hùng Lân) iconic Gold-Red Winged Cross Hilt + Ruby Core */
-  private buildHesmanHilt(): THREE.Group {
-    const group = new THREE.Group();
-
-    const goldMat = new THREE.MeshStandardMaterial({
-      color: 0xffdf40,
-      emissive: 0xcc8800,
-      emissiveIntensity: 1.0,
-      metalness: 0.85,
-      roughness: 0.18,
-    });
-    const redMat = new THREE.MeshStandardMaterial({
-      color: 0xff2222,
-      emissive: 0xcc0000,
-      emissiveIntensity: 1.15,
-      metalness: 0.65,
-      roughness: 0.22,
-    });
-    const rubyGemMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(3.0, 0.35, 0.55), // Blazing Ruby Gem
-    });
-
-    // Classic crimson-wrapped grip
-    const grip = new THREE.Mesh(new THREE.CylinderGeometry(7.5, 8.5, 86, 12), redMat);
-    grip.rotation.z = Math.PI / 2;
-    grip.position.x = -6;
-    group.add(grip);
-
-    // Golden pommel crown
-    const pommel = new THREE.Mesh(new THREE.ConeGeometry(15, 26, 6), goldMat);
-    pommel.rotation.z = Math.PI / 2;
-    pommel.position.x = -58;
-    group.add(pommel);
-
-    // Broad Iconic Hesman Golden Winged Crossguard
-    const guardCore = new THREE.Mesh(new THREE.BoxGeometry(26, 134, 18), goldMat);
-    guardCore.position.x = 36;
-    group.add(guardCore);
-
-    // Swept eagle-wing tips on crossguard
-    const wingTipGeo = new THREE.ConeGeometry(14, 42, 4);
-    const upperWing = new THREE.Mesh(wingTipGeo, goldMat);
-    upperWing.position.set(48, 76, 0);
-    upperWing.rotation.z = -0.4;
-    group.add(upperWing);
-
-    const lowerWing = new THREE.Mesh(wingTipGeo, goldMat);
-    lowerWing.position.set(48, -76, 0);
-    lowerWing.rotation.z = Math.PI + 0.4;
-    group.add(lowerWing);
-
-    // Crimson emblem collar + glowing Ruby gem
-    const collar = new THREE.Mesh(new THREE.BoxGeometry(30, 38, 22), redMat);
-    collar.position.x = 38;
-    group.add(collar);
-
-    const ruby = new THREE.Mesh(new THREE.OctahedronGeometry(13, 1), rubyGemMat);
-    ruby.position.set(40, 0, 14);
-    group.add(ruby);
-
-    return group;
   }
 
   public resize(width: number, height: number): void {
-    this.width = width;
-    this.height = height;
-
+    this.width = Math.max(1, width);
+    this.height = Math.max(1, height);
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.renderer.setPixelRatio(dpr);
-    this.renderer.setSize(width, height, false);
-    this.composer.setSize(width, height);
-    this.bloomPass.setSize(width, height);
+    this.renderer.setSize(this.width, this.height, false);
+    this.composer.setPixelRatio(dpr);
+    this.composer.setSize(this.width, this.height);
 
-    // Calibrate PerspectiveCamera so z=0 plane aligns 1:1 with screen pixels
-    this.camera.aspect = width / height;
+    this.camera.aspect = this.width / this.height;
     const fovRad = (this.camera.fov * Math.PI) / 180;
-    this.camZ = (height * 0.5) / Math.tan(fovRad * 0.5);
-    this.camera.position.set(width * 0.5, height * 0.5, this.camZ);
-    this.camera.lookAt(width * 0.5, height * 0.5, 0);
+    this.camZ = (this.height * 0.5) / Math.tan(fovRad * 0.5);
+    this.camera.position.set(this.width * 0.5, this.height * 0.5, this.camZ);
+    this.camera.lookAt(this.width * 0.5, this.height * 0.5, 0);
     this.camera.updateProjectionMatrix();
 
-    this.flashMesh.scale.set(width + 120, height + 120, 1);
-    this.flashMesh.position.set(width * 0.5, height * 0.5, 100);
+    (this.cu.uRes.value as THREE.Vector2).set(this.width, this.height);
+
+    // quarter-resolution finger mask
+    this.maskCanvas.width = Math.max(16, Math.ceil(this.width / 4));
+    this.maskCanvas.height = Math.max(16, Math.ceil(this.height / 4));
+    this.maskTex.dispose();
   }
 
-  public triggerEvent(event: string, frame: GestureFrame, theme: ThemeConfig): void {
-    if (event === 'CHARGE_START') {
-      this.spawnSparks(frame.center.x, frame.center.y, 45, 560);
-    } else if (event === 'READY_LOCKED') {
-      this.flashIntensity = 0.55;
-      this.shakeIntensity = 14;
-      this.spawnSparks(frame.hiltPos.x, frame.hiltPos.y, 65, 760);
-      this.spawnSparks(frame.tipPos.x, frame.tipPos.y, 65, 760);
-    } else if (event === 'SWORD_FORMED') {
-      this.flashIntensity = 0.35;
-      this.shakeIntensity = 20;
-      this.spawnSparks(frame.hiltPos.x, frame.hiltPos.y, 95, 920);
-      this.spawnSparks(frame.tipPos.x, frame.tipPos.y, 80, 840);
-      this.trail = [];
-    } else if (event === 'SLASH_HEAVY') {
-      this.shakeIntensity = Math.max(this.shakeIntensity, 9);
-      this.spawnSparks(frame.tipPos.x, frame.tipPos.y, 45, 780);
-    } else if (event === 'DISMISSED') {
-      this.trail = [];
+  public triggerEvent(event: SwordEvent, frame: GestureFrame, theme: ThemeConfig): void {
+    this.syncTheme(theme, frame.summonStyle);
+    const ref = this.refOf(frame);
+    const k = ref / 65;
+    const hilt = this.worldPt(frame.hiltPos, this.width * 0.5, this.height * 0.5);
+    const tip = this.worldPt(frame.tipPos, hilt.x + ref, hilt.y);
+    const ctr = this.worldPt(frame.center, hilt.x, hilt.y);
+    const motion = this.reducedMotion ? 0.25 : 1;
+
+    switch (event) {
+      case 'CHARGE_START':
+        this.sparks.burst(ctr.x, ctr.y, 40, 520 * k, { width: 3 * k, life: 0.55, grav: ref * 4 });
+        this.spawnShockwave(ctr.x, ctr.y, ref * 5, this.cStream, 0.45, 0.12, 0.6);
+        break;
+      case 'CHARGE_READY':
+        this.readyPulse = 1;
+        this.flash = Math.max(this.flash, 0.15 * motion);
+        this.sparks.burst(ctr.x, ctr.y, 70, 760 * k, { width: 3.4 * k, life: 0.6, grav: ref * 3 });
+        this.spawnShockwave(ctr.x, ctr.y, ref * 4.5, this.cStream, 0.4, 0.06, 0.45);
+        break;
+      case 'CHARGE_FIZZLE':
+        this.fizzleT = 0;
+        this.fizzleLevel = this.lastChargeLevel;
+        this.fizzleX = ctr.x;
+        this.fizzleY = ctr.y;
+        this.sparks.burst(ctr.x, ctr.y, 24, 260 * k, { width: 2.4 * k, life: 0.7, grav: ref * 14, drag: 2.5 });
+        break;
+      case 'DRAW_START':
+        this.sparks.burst(ctr.x, ctr.y, 36, 640 * k, { width: 3 * k, life: 0.5, grav: ref * 2 });
+        this.shake = Math.max(this.shake, 4 * k * motion);
+        break;
+      case 'READY_LOCKED':
+        this.flash = Math.max(this.flash, 0.25 * motion);
+        this.shake = Math.max(this.shake, 14 * k * motion);
+        this.sparks.burst(hilt.x, hilt.y, 55, 780 * k, { width: 3.4 * k, life: 0.65, grav: ref * 5 });
+        this.sparks.burst(tip.x, tip.y, 55, 780 * k, { width: 3.4 * k, life: 0.65, grav: ref * 5 });
+        this.spawnShockwave(hilt.x, hilt.y, ref * 5.5, this.cMid, 0.45, 0.05, 0.6);
+        break;
+      case 'SWORD_FORMED':
+        this.hitStop = Math.max(this.hitStop, 0.08);
+        this.formClock = 0;
+        this.formSeen = true;
+        this.formBurstDone = false;
+        this.dismissing = false;
+        this.reveal = 0;
+        this.heat = 1;
+        this.flash = Math.max(this.flash, 0.25 * motion);
+        this.trailCount = 0;
+        this.hasLastTrail = false;
+        break;
+      case 'SLASH_HEAVY': {
+        const power = clamp01(((frame.slash ? num(frame.slash.power, 1) : 1) - 1)) + 1;
+        this.hitStop = Math.max(this.hitStop, 0.06);
+        this.chroma = Math.max(this.chroma, 1 * motion);
+        this.shake = Math.max(this.shake, (8 + power * 6) * k * motion);
+        this.flash = Math.max(this.flash, 0.12 * power * motion);
+        this.speedlines = Math.max(this.speedlines, (0.78 + 0.12 * (power - 1)) * (this.reducedMotion ? 0.3 : 1));
+        if (this.frameSlashKind === 'NONE') this.frameSlashKind = 'HEAVY';
+        const s = frame.slash;
+        const from = s ? this.worldPt(s.from, tip.x, tip.y) : tip;
+        const to = s ? this.worldPt(s.to, tip.x, tip.y) : tip;
+        let dx = to.x - from.x;
+        let dy = to.y - from.y;
+        if (Math.hypot(dx, dy) < 20 && s && s.dir && Math.hypot(num(s.dir.x, 0), num(s.dir.y, 0)) > 0.1) {
+          dx = num(s.dir.x, 0);
+          dy = -num(s.dir.y, 0);
+        }
+        const dl = Math.hypot(dx, dy) || 1;
+        dx /= dl;
+        dy /= dl;
+        this.spawnSlashMark(from.x, from.y, to.x, to.y, dx, dy, power, ref, false);
+        this.spawnShockwave(to.x, to.y, ref * 4 * (0.8 + 0.3 * power), this.cMid, 0.4, 0.05, 0.6);
+        this.sparks.burst(to.x, to.y, 50, 900 * k, {
+          width: 3.4 * k, life: 0.6, grav: ref * 6, dirX: dx, dirY: dy, spread: 0.9,
+        });
+        break;
+      }
+      case 'ULTIMATE_READY':
+        this.readyPulse = 1;
+        this.flash = Math.max(this.flash, 0.28 * motion);
+        this.shake = Math.max(this.shake, 10 * k * motion);
+        this.spawnShockwave(hilt.x, hilt.y, ref * 4.5, this.cCore, 0.42, 0.06, 0.72);
+        this.spawnShockwave(tip.x, tip.y, ref * 5.2, this.cMid, 0.45, 0.06, 0.78);
+        this.sparks.burst(hilt.x, hilt.y, 28, 620 * k, { width: 3 * k, life: 0.5, grav: ref * 3 });
+        this.sparks.burst(tip.x, tip.y, 36, 720 * k, { width: 3.2 * k, life: 0.5, grav: ref * 3 });
+        break;
+      case 'ULTIMATE_SLASH':
+        this.triggerDirectionalUltimate(frame, hilt, tip, ref, k, motion, {
+          hitStop: 0.12,
+          shake: 34,
+          chroma: 2.2,
+          flash: 0.45,
+          preferDir: false,
+          defaultDx: 0,
+          defaultDy: -1,
+          slashPower: 2.2,
+          slashWidthMul: 1,
+          slashLife: 0.9,
+          beamWidthMul: 1,
+          beamLife: 0.9,
+          beamTaper: 0.15,
+          shockDelay: 0.16,
+          outerShockRadiusMul: 0.58,
+          sparkSpeed: 1250,
+          spanMul: Math.min(this.width, this.height) * 0.65,
+          spread: 1.3,
+        });
+        break;
+      case 'ULTIMATE_HORIZONTAL':
+        this.triggerDirectionalUltimate(frame, hilt, tip, ref, k, motion, {
+          hitStop: 0.10,
+          shake: 32,
+          chroma: 2.2,
+          flash: 0.40,
+          preferDir: true,
+          defaultDx: tip.x >= hilt.x ? 1 : -1,
+          defaultDy: 0,
+          slashPower: 2.4,
+          slashWidthMul: 1.45,
+          slashLife: 0.95,
+          beamWidthMul: 1.42,
+          beamLife: 0.95,
+          beamTaper: 0.06,
+          shockDelay: 0.14,
+          outerShockRadiusMul: 0.62,
+          sparkSpeed: 1280,
+          spanMul: Math.max(this.width, this.height) * 0.72,
+          spread: 1.15,
+        });
+        break;
+      case 'ULTIMATE_CROSS': {
+        this.hitStop = Math.max(this.hitStop, 0.12);
+        this.speedlines = Math.max(this.speedlines, this.reducedMotion ? 0.35 : 1);
+        this.shake = Math.max(this.shake, 36 * k * motion);
+        this.chroma = Math.max(this.chroma, 2.4 * motion);
+        this.flash = Math.max(this.flash, 0.5 * motion);
+        this.heat = 1;
+        this.frameSlashKind = 'ULTIMATE';
+        this.ultBeamActive = false;
+        this.ultBeamMesh.visible = false;
+
+        const cx = this.width * 0.5;
+        const cy = this.height * 0.5;
+        const diag = Math.hypot(this.width, this.height) * 1.45;
+        const deg42 = (42 * Math.PI) / 180;
+        const dx1 = Math.cos(deg42);
+        const dy1 = Math.sin(deg42);
+        const dx2 = Math.cos(-deg42);
+        const dy2 = Math.sin(-deg42);
+
+        this.spawnSlashMark(
+          cx - dx1 * diag * 0.5,
+          cy - dy1 * diag * 0.5,
+          cx + dx1 * diag * 0.5,
+          cy + dy1 * diag * 0.5,
+          dx1,
+          dy1,
+          2.45,
+          ref,
+          true,
+          { widthMul: 1.2, maxLife: 1.18, headClock: 0.04, hold: 0.6, z: 29 }
+        );
+        this.spawnSlashMark(
+          cx - dx2 * diag * 0.5,
+          cy - dy2 * diag * 0.5,
+          cx + dx2 * diag * 0.5,
+          cy + dy2 * diag * 0.5,
+          dx2,
+          dy2,
+          2.45,
+          ref,
+          true,
+          { widthMul: 1.2, maxLife: 1.18, headClock: -0.04, hold: 0.6, z: 29.5 }
+        );
+
+        this.crossGlowActive = true;
+        this.crossGlowAge = 0;
+        this.crossGlowX = cx;
+        this.crossGlowY = cy;
+
+        const maxDim = Math.max(this.width, this.height);
+        this.spawnShockwave(cx, cy, maxDim * 0.40, this.cCore, 0.48, 0.085, 0.9);
+        this.pendingShocks.push({
+          delay: 0.1,
+          x: cx,
+          y: cy,
+          radius: maxDim * 0.62,
+          color: this.cMid.clone(),
+          life: 0.58,
+          thick: 0.065,
+          alpha: 0.85,
+        });
+
+        this.sparks.burst(cx, cy, 140, 1380 * k, {
+          width: 4.5 * k, life: 0.84, grav: ref * 4,
+        });
+        const armSpan = Math.min(this.width, this.height) * 0.58;
+        for (const sgn of [-1, 1]) {
+          this.sparks.burst(cx + dx1 * sgn * armSpan * 0.5, cy + dy1 * sgn * armSpan * 0.5, 22, 920 * k, {
+            width: 3.5 * k, life: 0.68, grav: ref * 4, dirX: dx1 * sgn, dirY: dy1 * sgn, spread: 1.0,
+          });
+          this.sparks.burst(cx + dx2 * sgn * armSpan * 0.5, cy + dy2 * sgn * armSpan * 0.5, 22, 920 * k, {
+            width: 3.5 * k, life: 0.68, grav: ref * 4, dirX: dx2 * sgn, dirY: dy2 * sgn, spread: 1.0,
+          });
+        }
+        break;
+      }
+      case 'DISMISSED':
+        if (this.cachedPose.valid || this.livePose.valid) {
+          this.dismissing = true;
+          this.dismissClock = 0;
+          this.reveal = Math.max(this.reveal, 0.05);
+          this.sparks.burst(tip.x, tip.y, 30, 380 * k, { width: 2.6 * k, life: 0.7, grav: ref * 8 });
+        }
+        this.trailCount = 0;
+        this.hasLastTrail = false;
+        break;
+      default:
+        break;
     }
   }
 
   public updateAndRender(dt: number, frame: GestureFrame, theme: ThemeConfig): void {
-    this.time += dt;
-    this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 42);
-    this.flashIntensity = Math.max(0, this.flashIntensity - dt * 2.4);
+    dt = Math.min(Math.max(num(dt, 1 / 60), 0), 0.1);
+    this.syncTheme(theme, frame.summonStyle);
 
-    // Sync theme colors & distinct 3D hilts (Voltron vs Hesman)
-    const isHesman = theme.id === 'hesman';
-    this.voltronHilt.visible = !isHesman;
-    this.hesmanHilt.visible = isHesman;
+    const retroTarget = theme.comicMode ? 1 : 0;
+    this.retro90s += (retroTarget - this.retro90s) * expo(dt, 6);
+    if (this.retro90s < 0.002 && retroTarget === 0) this.retro90s = 0;
+    if (this.retro90s > 0.998 && retroTarget === 1) this.retro90s = 1;
 
-    const midCol = new THREE.Color(theme.innerPlasma);
-    const outCol = new THREE.Color(theme.outerGlow);
+    // hit-stop freezes the VFX simulation clock only; the video texture keeps updating
+    let sdt = dt;
+    if (this.hitStop > 0) {
+      this.hitStop -= dt;
+      sdt = 0;
+    }
+    this.time += sdt;
+    this.realTime += dt;
 
-    // Sync HDR spark & lightning colors per version
-    this.sparkMat.color.set(theme.accentSpark).multiplyScalar(2.4);
-    this.lightningMat.color.set(theme.lightningColor).multiplyScalar(2.4);
+    const W = this.width;
+    const H = this.height;
+    const ref = this.refOf(frame);
+    const k = ref / 65;
+    const u = ref / MODEL_PALM;
+    const motion = this.reducedMotion ? 0.25 : 1;
+    const state = frame.state;
+    const rawSwing = num(frame.swingNorm, 0);
+    const swingN = clamp01(rawSwing / 1.2);
+    const dismissP = clamp01(num(frame.dismissProgress, 0));
 
-    this.starburstMat.uniforms.uTime.value = this.time;
-    this.starburstMat.uniforms.uRayColor.value.copy(midCol);
-    this.starburstMat.uniforms.uOuterColor.value.copy(outCol);
+    const hilt = this.worldPt(frame.hiltPos, W * 0.5, H * 0.5);
+    const tip = this.worldPt(frame.tipPos, hilt.x + ref * 4, hilt.y);
+    const ctr = this.worldPt(frame.center, hilt.x, hilt.y);
 
-    this.streamMat.uniforms.uTime.value = this.time;
-    // Ref Images 4 & 5: Pink-magenta hot plasma when stretching, blazing gold-orange when locked
-    this.streamMat.uniforms.uMidColor.value.set(
-      frame.state === 'READY_LOCK' ? theme.innerPlasma : '#ff85d0'
-    );
-    this.streamMat.uniforms.uOuterColor.value.copy(outCol);
+    // real-time juice decay
+    this.shake *= Math.exp(-dt * 6);
+    if (this.shake < 0.15) this.shake = 0;
+    this.flash *= Math.exp(-dt * 8);
+    this.chroma *= Math.exp(-dt * 7);
+    this.readyPulse *= Math.exp(-dt * 4.5);
+    this.speedlines *= Math.exp(-dt * 5.5);
+    if (this.speedlines < 0.004) this.speedlines = 0;
 
-    this.bladeMat.uniforms.uTime.value = this.time;
-    this.bladeMat.uniforms.uMidColor.value.copy(midCol);
-    this.bladeMat.uniforms.uOuterColor.value.copy(outCol);
-
-    this.tipFlareMat.uniforms.uTime.value = this.time;
-    this.tipFlareMat.uniforms.uTint.value.copy(midCol);
-    this.hiltFlareMat.uniforms.uTime.value = this.time;
-    this.hiltFlareMat.uniforms.uTint.value.copy(outCol);
-
-    this.trailMat.uniforms.uPrimary.value.copy(midCol);
-    this.trailMat.uniforms.uSecondary.value.copy(outCol);
-    this.hiltLight.color.copy(midCol);
-
-    // Camera shake around calibrated 3D perspective center
-    if (this.shakeIntensity > 0.4) {
-      this.camera.position.x = this.width * 0.5 + (Math.random() - 0.5) * this.shakeIntensity * 2;
-      this.camera.position.y = this.height * 0.5 + (Math.random() - 0.5) * this.shakeIntensity * 2;
-    } else {
-      this.camera.position.x = this.width * 0.5;
-      this.camera.position.y = this.height * 0.5;
+    // deferred consecutive shockwaves (real time)
+    for (let i = this.pendingShocks.length - 1; i >= 0; i--) {
+      const ps = this.pendingShocks[i];
+      ps.delay -= dt;
+      if (ps.delay <= 0) {
+        this.spawnShockwave(ps.x, ps.y, ps.radius, ps.color, ps.life, ps.thick, ps.alpha);
+        this.pendingShocks.splice(i, 1);
+      }
     }
 
-    // Hide all state meshes by default
+    // formation clock (sim time)
+    const wielding = state === 'WIELDING';
+    const ultReady = wielding && !!frame.ultimateReady;
+    const ultCharge = wielding ? (ultReady ? 1 : clamp01(num(frame.ultimateCharge, 0))) : 0;
+    if (wielding && rawSwing > 0.7) {
+      const swingTarget = clamp01((rawSwing - 0.7) / 0.75) * 0.78 * (this.reducedMotion ? 0.3 : 1);
+      if (swingTarget > this.speedlines) {
+        this.speedlines += (swingTarget - this.speedlines) * expo(dt, 14);
+      }
+    }
+    if (wielding && !this.prevWielding && !this.formSeen) {
+      // joined mid-state (demo/frozen frame): derive the animation from stateTime
+      this.formClock = Math.max(0, num(frame.stateTime, 99));
+      this.formSeen = true;
+      this.formBurstDone = true;
+      this.tipWavePending = false;
+    }
+    if (wielding) this.dismissing = false;
+    if (!wielding && !this.dismissing) {
+      this.formSeen = false;
+      this.formClock = 99;
+      this.reveal = 0;
+    }
+    this.prevWielding = wielding;
+    if (wielding || this.dismissing) this.formClock += sdt;
+
+    // ---------------- sword pose ----------------
+    if (wielding) {
+      this.fillPose(this.livePose, frame, hilt, tip, ref);
+      this.copyPose(this.cachedPose, this.livePose);
+    }
+    const swordLive = wielding || this.dismissing;
+    const pose = wielding ? this.livePose : this.cachedPose;
+    if (swordLive && !pose.valid) this.dismissing = false;
+
+    // reveal / heat
+    if (wielding) {
+      this.reveal = easeOut3(this.formClock / BLADE_GROW);
+      this.heat = clamp01(1 - (this.formClock - 0.1) / (FORM_COOL - 0.1));
+      if (!this.formBurstDone && this.formClock >= BLADE_GROW - 0.02) {
+        this.formBurstDone = true;
+        this.flash = Math.max(this.flash, 0.35 * motion);
+        this.shake = Math.max(this.shake, 26 * k * motion);
+        this.chroma = Math.max(this.chroma, 0.6 * motion);
+        this.spawnShockwave(pose.hx, pose.hy, ref * 6, this.cMid, 0.5, 0.05, 0.7);
+        this.tipWavePending = true;
+        const along = (t: number) => this.bladePoint(pose, t, this.v4);
+        for (let i = 0; i < 6; i++) {
+          const p = along(i / 5);
+          this.sparks.burst(p.x, p.y, 16, 760 * k, { width: 3.2 * k, life: 0.7, grav: ref * 5 });
+        }
+        this.sparks.burst(pose.hx, pose.hy, 60, 900 * k, { width: 3.6 * k, life: 0.7, grav: ref * 5 });
+      }
+      if (this.tipWavePending && this.formClock >= BLADE_GROW + 0.12) {
+        this.tipWavePending = false;
+        const p = this.bladePoint(pose, 1, this.v4);
+        this.spawnShockwave(p.x, p.y, ref * 4.5, this.cMid, 0.45, 0.05, 0.6);
+        this.sparks.burst(p.x, p.y, 40, 820 * k, { width: 3.2 * k, life: 0.6, grav: ref * 5 });
+      }
+    } else if (this.dismissing) {
+      this.dismissClock += sdt;
+      const p = clamp01(this.dismissClock / DISMISS_TIME);
+      this.reveal = 1 - p * p;
+      this.heat = 0.25 * (1 - p);
+      const tp = this.bladePoint(pose, this.reveal, this.v4);
+      const tx = tp.x;
+      const ty = tp.y;
+      this.sparks.emit('ember', 200, sdt, () =>
+        this.sparks.burst(tx, ty, 1, 260 * k, { width: 2.6 * k, life: 0.6, grav: ref * 9, drag: 2.5 })
+      );
+      if (this.dismissClock >= DISMISS_TIME) {
+        this.dismissing = false;
+        this.reveal = 0;
+        this.formSeen = false;
+        this.formClock = 99;
+      }
+    }
+
+    // ---------------- reset per-frame visibility ----------------
     this.starburstMesh.visible = false;
     this.streamMesh.visible = false;
-    this.swordGroup.visible = false;
     this.tipFlareMesh.visible = false;
     this.hiltFlareMesh.visible = false;
-    this.trailMesh.visible = false;
+    this.swordGroup.visible = false;
+    this.boltBatch.begin();
+    this.stepBolts(sdt);
 
-    // Helper: convert screen Y (down) -> Three.js world Y (up)
-    const wy = (sy: number) => this.height - sy;
-    const hiltW = { x: frame.hiltPos.x, y: wy(frame.hiltPos.y) };
-    const tipW = { x: frame.tipPos.x, y: wy(frame.tipPos.y) };
-    const centerW = { x: frame.center.x, y: wy(frame.center.y) };
-    const angleW = -frame.angle;
+    let lightLineK = 0;
+    let lightA = hilt;
+    let lightB = tip;
+    let centerK = 0;
+    let centerR = ref * 6;
+    let lightMix = 0; // 0 = theme plasma, 1 = stream color
+    const cpos = { x: ctr.x, y: ctr.y };
+    const ePos = this.v3;
+    let eInt = 0;
+    ePos.set(ctr.x, ctr.y, ref * 2);
 
-    let lightningActive = false;
-    let lightningA = new THREE.Vector3(hiltW.x, hiltW.y, 0);
-    let lightningB = new THREE.Vector3(tipW.x, tipW.y, 0);
-    let lightningJitter = 20;
+    const t = this.time;
+    this.starburstMat.uniforms.uTime.value = t;
+    this.streamMat.uniforms.uTime.value = t;
+    this.bladeMat.uniforms.uTime.value = t;
+    this.tipFlareMat.uniforms.uTime.value = t;
+    this.hiltFlareMat.uniforms.uTime.value = t;
 
-    // ---------------- STATE VISUALS ----------------
-    if (frame.state === 'CHARGING') {
-      this.starburstMesh.visible = true;
-      const sz = 440 + frame.chargeProgress * 360;
-      this.starburstMesh.position.set(centerW.x, centerW.y, 0);
-      this.starburstMesh.scale.set(sz, sz, 1);
-      this.starburstMat.uniforms.uIntensity.value = 0.75 + frame.chargeProgress * 0.4;
-
-      this.spawnSparks(centerW.x, centerW.y, 6, 560);
-      if (frame.leftHand && frame.rightHand) {
-        lightningActive = true;
-        lightningA.set(frame.leftHand.palmCenter.x, wy(frame.leftHand.palmCenter.y), 0);
-        lightningB.set(frame.rightHand.palmCenter.x, wy(frame.rightHand.palmCenter.y), 0);
-        lightningJitter = 22;
-      }
-    } else if (frame.state === 'DRAWING' || frame.state === 'READY_LOCK') {
-      const isLocked = frame.state === 'READY_LOCK';
-      if (frame.length > 15) {
-        this.streamMesh.visible = true;
-        this.streamMesh.position.set(hiltW.x, hiltW.y, 0);
-        this.streamMesh.rotation.z = angleW;
-        const thickness = isLocked ? 72 : 44 + frame.drawProgress * 28;
-        this.streamMesh.scale.set(frame.length, thickness, 1);
-        this.streamMat.uniforms.uIntensity.value = isLocked ? 1.15 : 0.95 + frame.drawProgress * 0.2;
-
-        const flareSz = isLocked ? 220 : 120 + frame.drawProgress * 70;
-        this.hiltFlareMesh.visible = true;
-        this.hiltFlareMesh.position.set(hiltW.x, hiltW.y, 5);
-        this.hiltFlareMesh.scale.set(flareSz, flareSz, 1);
-        this.hiltFlareMat.uniforms.uIntensity.value = 0.95;
-
-        this.tipFlareMesh.visible = true;
-        this.tipFlareMesh.position.set(tipW.x, tipW.y, 5);
-        this.tipFlareMesh.scale.set(flareSz, flareSz, 1);
-        this.tipFlareMat.uniforms.uIntensity.value = 0.95;
-
-        lightningActive = true;
-        lightningJitter = isLocked ? 34 : 24;
-
-        this.spawnSparks(hiltW.x, hiltW.y, isLocked ? 5 : 3, 480);
-        this.spawnSparks(tipW.x, tipW.y, isLocked ? 5 : 3, 480);
-      }
-    } else if (frame.state === 'WIELDING') {
-      const swingBoost = Math.min(1, frame.swingSpeed / 1800);
-
-      // True 3D Sword anchored to fist with standard right-handed 3D orientation + Depth Scaling!
-      const s = frame.handScale || 1;
-      this.swordGroup.visible = true;
-      this.swordGroup.position.set(hiltW.x, hiltW.y, 0);
-      this.swordGroup.scale.setScalar(s);
-
-      // Convert screen-down dir3D.y / up3D.y to world-up Y by negating Y
-      const xAxis = new THREE.Vector3(frame.dir3D.x, -frame.dir3D.y, frame.dir3D.z).normalize();
-      const refUp = new THREE.Vector3(frame.up3D.x, -frame.up3D.y, frame.up3D.z).normalize();
-      let zAxis = new THREE.Vector3().crossVectors(xAxis, refUp);
-      if (zAxis.lengthSq() < 0.001) zAxis.set(0, 0, 1);
-      else zAxis.normalize();
-      const yAxis = new THREE.Vector3().crossVectors(zAxis, xAxis).normalize();
-
-      const rotMat = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis);
-      this.swordGroup.quaternion.setFromRotationMatrix(rotMat);
-
-      // Balance sword emergence point: emerge right from the Lion's jaws when LIONS: ON
-      const guardOffset = this.lionsEnabled ? 72 : 36;
-      this.blade3DMesh.position.x = guardOffset;
-      this.bladeMesh.position.x = guardOffset;
-      this.voltronHilt.position.x = this.lionsEnabled ? 36 : 0;
-      this.hesmanHilt.position.x = this.lionsEnabled ? 36 : 0;
-
-      const bladeLen = Math.max(160, frame.length - guardOffset);
-      const bladeWidth = 48 + swingBoost * 10;
-      this.blade3DMesh.scale.set(bladeLen, bladeWidth, bladeWidth);
-      this.blade3DMat.emissive.copy(midCol);
-
-      const auraThickness = 78 + swingBoost * 18;
-      this.bladeMesh.scale.set(bladeLen, auraThickness, 1);
-      this.bladeMat.uniforms.uIntensity.value = 0.95 + swingBoost * 0.35;
-      this.bladeMat.uniforms.uTurbulence.value = 0.28 + swingBoost * 0.2;
-
-      const scaledLen = frame.length * s;
-      const tipWorld = new THREE.Vector3(
-        hiltW.x + xAxis.x * scaledLen,
-        hiltW.y + xAxis.y * scaledLen,
-        xAxis.z * scaledLen
+    // ---------------- CHARGING: starburst + inward particles + hand arc ----------------
+    if (state === 'CHARGING') {
+      const ch = clamp01(num(frame.chargeProgress, 0));
+      this.lastChargeLevel = ch;
+      const size = ref * (2.2 + 5.0 * easeOut3(ch)) * (1 + 0.1 * this.readyPulse);
+      this.showStarburst(ctr.x, ctr.y, size, 0.5 + 0.3 * ch + this.readyPulse * 0.3);
+      this.sparks.emit('attract', 50 + 170 * ch, sdt, () =>
+        this.sparks.spawnAttracted(ctr.x, ctr.y, ref * (2.4 + 3.5 * ch), 0.42, Math.max(2.2, ref * 0.05))
       );
-      const tipFlareSz = (220 + swingBoost * 90) * s * (0.94 + Math.sin(this.time * 18) * 0.06);
-      this.tipFlareMesh.visible = true;
-      this.tipFlareMesh.position.copy(tipWorld);
-      this.tipFlareMesh.scale.set(tipFlareSz, tipFlareSz, 1);
-      this.tipFlareMesh.rotation.z = angleW * 0.35;
-      this.tipFlareMat.uniforms.uIntensity.value = 1.0 + swingBoost * 0.3;
-
-      const guardWorld = new THREE.Vector3(
-        hiltW.x + xAxis.x * (38 * s),
-        hiltW.y + xAxis.y * (38 * s),
-        xAxis.z * (38 * s)
+      this.sparks.emit('chargeSpark', 20 + 40 * ch, sdt, () =>
+        this.sparks.burst(ctr.x, ctr.y, 1, 300 * k, { width: 2.6 * k, life: 0.45, ambient: true, grav: ref * 3 })
       );
-      this.hiltFlareMesh.visible = true;
-      this.hiltFlareMesh.position.copy(guardWorld);
-      this.hiltFlareMesh.scale.set(100 * s, 100 * s, 1);
-      this.hiltFlareMat.uniforms.uIntensity.value = 0.68;
-
-      if (Math.random() < 0.65 + swingBoost * 0.35) {
-        lightningActive = true;
-        lightningA.copy(guardWorld);
-        lightningB.copy(tipWorld);
-        lightningJitter = (12 + swingBoost * 16) * s;
+      const l = this.handPalm(frame.leftHand);
+      const r = this.handPalm(frame.rightHand);
+      if (l && r) this.addBolt(l.x, H - l.y, 8, r.x, H - r.y, 8, ref * 0.3, ref * 0.07, 0.9);
+      centerK = 0.25 + 0.9 * ch + this.readyPulse * 0.8;
+      centerR = ref * (5 + ch * 4);
+      lightMix = 1;
+      ePos.set(ctr.x, ctr.y, ref * 2.5);
+      eInt = 4 + 12 * ch + this.readyPulse * 10;
+    }
+    if (state === 'CHARGING') this.fizzleT = -1;
+    if (this.fizzleT >= 0) {
+      this.fizzleT += sdt;
+      const p = this.fizzleT / 0.4;
+      if (p >= 1) {
+        this.fizzleT = -1;
+      } else {
+        const size = ref * (2.2 + 5.0 * easeOut3(this.fizzleLevel)) * (1 - easeOut3(p)) * (0.85 + 0.3 * Math.sin(t * 60));
+        this.showStarburst(this.fizzleX, this.fizzleY, Math.max(size, 1), (0.8 + 0.4 * this.fizzleLevel) * (1 - p) * (1 - p));
+        centerK = 0.5 * (1 - p);
+        ePos.set(this.fizzleX, this.fizzleY, ref * 2);
+        eInt = 4 * (1 - p);
+        lightMix = 1;
+        cpos.x = this.fizzleX;
+        cpos.y = this.fizzleY;
       }
-
-      const sparkCount = 2 + Math.floor(swingBoost * 7);
-      const t = 0.2 + Math.random() * 0.8;
-      this.spawnSparks(
-        guardWorld.x + (tipWorld.x - guardWorld.x) * t,
-        guardWorld.y + (tipWorld.y - guardWorld.y) * t,
-        sparkCount,
-        240 + swingBoost * 450
-      );
-
-      this.updateTrail(dt, guardWorld, tipWorld);
     }
 
-    // Update GPU Lightning, Sparks, Shockwaves & Flash
-    this.updateLions(frame, wy);
-    this.updateLightning(lightningActive, lightningA, lightningB, lightningJitter);
-    this.updateSparks(dt);
-    this.updateShockwaves(dt);
+    if (this.crossGlowActive) {
+      this.crossGlowAge += sdt;
+      const crossLife = 1.18;
+      if (this.crossGlowAge >= crossLife) {
+        this.crossGlowActive = false;
+      } else {
+        const cp = this.crossGlowAge / crossLife;
+        const cf = cp < 0.55 ? 1 : Math.pow(Math.max(0, 1 - (cp - 0.55) / 0.45), 1.4);
+        if (state !== 'CHARGING' && this.fizzleT < 0) {
+          const size = ref * (6.8 + 1.2 * Math.sin(this.realTime * 22)) * (0.7 + 0.3 * cf);
+          this.showStarburst(this.crossGlowX, this.crossGlowY, size, 1.35 * cf);
+        }
+        centerK = Math.max(centerK, 1.35 * cf);
+        centerR = Math.max(centerR, ref * 8.5);
+        cpos.x = this.crossGlowX;
+        cpos.y = this.crossGlowY;
+        eInt = Math.max(eInt, 14 * cf);
+      }
+    }
 
-    this.flashMat.opacity = this.flashIntensity * 0.55;
-    this.flashMesh.visible = this.flashIntensity > 0.01;
+    // ---------------- DRAWING / READY_LOCK: plasma stream ----------------
+    if (state === 'DRAWING' || state === 'READY_LOCK') {
+      const locked = state === 'READY_LOCK';
+      const dx = tip.x - hilt.x;
+      const dy = tip.y - hilt.y;
+      const len = Math.hypot(dx, dy);
+      const dr = clamp01(num(frame.drawProgress, 0));
+      this.streamMix += ((locked ? 1 : 0) - this.streamMix) * expo(dt, 8);
+      if (len > ref * 0.25) {
+        this.streamMesh.visible = true;
+        this.streamMesh.position.set(hilt.x, hilt.y, 0);
+        this.streamMesh.rotation.z = Math.atan2(dy, dx);
+        const thick = ref * (locked ? 0.8 : 0.6 + 0.35 * dr);
+        this.streamMesh.scale.set(len, thick, 1);
+        this.streamMat.uniforms.uIntensity.value = locked ? 0.8 : 0.85 + dr * 0.2;
+        this.streamMat.uniforms.uTaper.value = locked ? 0.35 : 0;
+        (this.streamMat.uniforms.uMidColor.value as THREE.Color).copy(this.cStream).lerp(this.cMid, this.streamMix);
+        (this.streamMat.uniforms.uOuterColor.value as THREE.Color).copy(this.cOuter);
 
-    // Render full HDR Bloom frame
+        const fs = ref * (locked ? 3.6 : 2.2 + dr * 1.1);
+        this.showFlare(this.hiltFlareMesh, this.hiltFlareMat, hilt.x, hilt.y, 5, fs, 0.95, this.cOuter);
+        this.showFlare(this.tipFlareMesh, this.tipFlareMat, tip.x, tip.y, 5, fs, 0.95, this.cMid);
+        this.addBolt(hilt.x, hilt.y, 6, tip.x, tip.y, 6, ref * (locked ? 0.55 : 0.4), ref * 0.07, 0.85);
+        this.sparks.emit('end', locked ? 70 : 45, sdt, () => {
+          this.sparks.burst(hilt.x, hilt.y, 1, 420 * k, { width: 2.6 * k, life: 0.45, ambient: true, grav: ref * 4 });
+          this.sparks.burst(tip.x, tip.y, 1, 420 * k, { width: 2.6 * k, life: 0.45, ambient: true, grav: ref * 4 });
+        });
+        this.sparks.emit('stream', 40, sdt, () => {
+          const f = Math.random();
+          this.sparks.burst(hilt.x + dx * f, hilt.y + dy * f, 1, 220 * k, { width: 2.4 * k, life: 0.4, ambient: true, grav: ref * 3 });
+        });
+      }
+      lightLineK = (locked ? 0.55 : 0.3 + 0.3 * dr) * (len > ref * 0.25 ? 1 : 0);
+      lightMix = 1 - this.streamMix * 0.6;
+      ePos.set(hilt.x, hilt.y, ref * 2.5);
+      eInt = locked ? 10 : 5 + 4 * dr;
+    }
+
+    // ---------------- sword (forming, wielding, dismissing) ----------------
+    let showBlade = false;
+    if (swordLive && pose.valid) {
+      showBlade = true;
+      this.updateSword(frame, pose, ref, u, swingN, dismissP, ultCharge, ultReady, sdt, dt);
+      lightLineK = this.reveal * (0.55 + 0.9 * this.heat + 0.5 * swingN + ultCharge * (ultReady ? 0.6 : 0.38)) * (1 - dismissP * 0.5);
+      lightA = { x: pose.hx, y: pose.hy };
+      const tp = this.bladePoint(pose, this.reveal, this.v4);
+      lightB = { x: tp.x, y: tp.y };
+      ePos.set(pose.hx, pose.hy, ref * 2.2);
+      eInt = 6 + 10 * this.heat + 4 * swingN + ultCharge * (ultReady ? 10 : 6);
+      lightMix = 0;
+      this.hiltTrailUpdate(pose, sdt, swingN);
+    } else {
+      this.trailCount = 0;
+      this.hasLastTrail = false;
+      this.trailMesh.visible = false;
+    }
+
+    // ---------------- lions ----------------
+    this.updateLions(frame, state, showBlade ? pose : null, ref, dt);
+
+    // ---------------- robeast mini-game ----------------
+    if (this.robeastEnabled && wielding) {
+      const hits = this.robeasts.update({
+        sdt,
+        width: W,
+        height: H,
+        refScale: ref,
+        wielding: true,
+        frame,
+        prevTipScreen: this.prevTipScreen,
+        prevHiltScreen: this.prevHiltScreen,
+        forceHeavy: this.frameSlashKind === 'HEAVY' || this.frameSlashKind === 'ULTIMATE',
+        forceUltimate: this.frameSlashKind === 'ULTIMATE',
+        onEvent: this.robeastOnEvent,
+      });
+      for (const h of hits) {
+        this.hitStop = Math.max(this.hitStop, 0.05);
+        const sparkCount = h.broken ? (h.isBoss ? 80 : 44) : 28;
+        const sparkSpeed = (h.isBoss ? 1050 : 760) * k;
+        this.sparks.burst(h.x, h.y, sparkCount, sparkSpeed, {
+          width: (h.isBoss ? 3.8 : 3.2) * k,
+          life: 0.62,
+          grav: ref * 6,
+        });
+        this.spawnShockwave(
+          h.x,
+          h.y,
+          ref * (h.isBoss && h.broken ? 6.5 : 3.4),
+          h.broken ? this.cCore : this.cMid,
+          0.4,
+          0.06,
+          0.68
+        );
+        this.shake = Math.max(this.shake, (h.broken ? (h.isBoss ? 22 : 11) : 7) * k * motion);
+        this.flash = Math.max(this.flash, (h.broken ? (h.isBoss ? 0.3 : 0.14) : 0.08) * motion);
+      }
+      this.prevTipScreen = { x: num(frame.tipPos?.x, tip.x), y: num(frame.tipPos?.y, H - tip.y) };
+      this.prevHiltScreen = { x: num(frame.hiltPos?.x, hilt.x), y: num(frame.hiltPos?.y, H - hilt.y) };
+    } else {
+      this.robeasts.setVisible(false);
+      this.prevTipScreen = null;
+      this.prevHiltScreen = null;
+    }
+    this.frameSlashKind = 'NONE';
+
+    // ---------------- sparks, bolts, shockwaves, slash marks, ultimate pillar ----------------
+    this.sparks.update(sdt, k);
+    this.boltBatch.end();
+    this.updateShockwaves(sdt);
+    this.updateSlashMarks(sdt, dt);
+    this.updateUltimateBeam(sdt);
+
+    // energy light
+    this.energyLight.position.copy(ePos);
+    this.energyLight.distance = ref * 16;
+    this.energyLight.color.copy(lightMix > 0.5 ? this.cStream : this.cMid);
+    this.energyLight.intensity += (eInt * 0.07 - this.energyLight.intensity) * expo(dt, 14);
+
+    // ---------------- finger occlusion mask ----------------
+    const maskActive = !this.lionsEnabled && showBlade && this.updateMask(frame, ref);
+    if (maskActive !== this.maskWasOn) {
+      this.cu.uMaskOn.value = maskActive ? 1 : 0;
+      this.maskWasOn = maskActive;
+    }
+
+    // ---------------- composite uniforms ----------------
+    const hasVideo = !!this.video && this.video.readyState >= 2 && this.video.videoWidth > 0;
+    this.cu.uHasVideo.value = hasVideo ? 1 : 0;
+    if (hasVideo && this.video) {
+      const va = this.video.videoWidth / Math.max(1, this.video.videoHeight);
+      const sa = W / H;
+      (this.cu.uVideoScale.value as THREE.Vector2).set(va > sa ? sa / va : 1, va > sa ? 1 : va / sa);
+    }
+
+    const shakeAmp = this.shake;
+    (this.cu.uShake.value as THREE.Vector2).set(
+      shakeAmp > 0 ? ((Math.random() - 0.5) * 2 * shakeAmp) / W : 0,
+      shakeAmp > 0 ? ((Math.random() - 0.5) * 2 * shakeAmp) / H : 0
+    );
+    this.cu.uChroma.value = this.chroma * 0.012 * motion;
+    this.cu.uFlash.value = Math.min(0.6, this.flash * 0.5);
+
+    let darkT = this.cinematic ? 0.4 : 0;
+    if (state === 'CHARGING' || state === 'DRAWING') darkT += 0.22 * clamp01(num(frame.chargeProgress, 0) + (state === 'DRAWING' ? 1 : 0));
+    if (wielding && this.formClock < FORM_COOL) darkT += 0.25 * (1 - this.formClock / FORM_COOL);
+    if (ultCharge > 0) darkT += ultCharge * (ultReady ? 0.36 : 0.26);
+    this.darkCur += (Math.min(darkT, 0.78) - this.darkCur) * expo(dt, 5);
+    let vignT = this.cinematic ? 0.55 : 0.08;
+    if (ultCharge > 0) vignT = Math.max(vignT, 0.2 + 0.36 * ultCharge);
+    this.vignCur += (Math.min(vignT, 0.75) - this.vignCur) * expo(dt, 5);
+    this.cu.uDarken.value = this.darkCur;
+    this.cu.uVignette.value = this.vignCur;
+    this.cu.uTime.value = this.realTime;
+    this.cu.uSpeedlines.value = clamp01(this.speedlines);
+    (this.cu.uThemeColor.value as THREE.Color).copy(this.cMid);
+    this.cu.uRetro90s.value = this.retro90s;
+
+    this.lightK += (lightLineK - this.lightK) * expo(dt, 14);
+    this.centerK += (centerK - this.centerK) * expo(dt, 14);
+    this.cLight.copy(this.cMid).lerp(this.cStream, lightMix).lerp(this.cCore, this.heat * 0.4 * (swordLive ? 1 : 0));
+    (this.cu.uLightColor.value as THREE.Color).copy(this.cLight);
+    (this.cu.uHilt.value as THREE.Vector2).set(lightA.x, lightA.y);
+    (this.cu.uTip.value as THREE.Vector2).set(lightB.x, lightB.y);
+    this.cu.uLineK.value = this.lightK * 0.22;
+    this.cu.uLineR.value = ref * 2.6;
+    (this.cu.uCenter.value as THREE.Vector2).set(cpos.x, cpos.y);
+    this.cu.uCenterK.value = this.centerK * 0.22;
+    this.cu.uCenterR.value = centerR;
+
     this.composer.render();
   }
 
-  private updateLions(frame: GestureFrame, wy: (sy: number) => number): void {
-    if (!this.lionsEnabled) {
-      this.redLion.root.visible = false;
-      this.greenLion.root.visible = false;
-      return;
-    }
+  // ------------------------------------------------------------------ helpers
 
-    const roaring = frame.state === 'CHARGING' || frame.state === 'DRAWING' || frame.state === 'READY_LOCK';
-    const jawAngle = roaring ? -0.48 : frame.state === 'WIELDING' ? -0.18 : -0.06;
-
-    // Helper to orient a 3D Lion Head directly from a hand's 3D landmarks (full 3D pitch/yaw/roll!)
-    const applyHand3DPose = (
-      lion: { root: THREE.Group; jaw: THREE.Group },
-      hand: NonNullable<GestureFrame['rightHand']>,
-      faceTarget: Vec2 | null
-    ) => {
-      const hx = hand.palmCenter.x;
-      const hy = wy(hand.palmCenter.y);
-      // Use palm length (wrist -> middleMcp) for rock-steady hand scale regardless of open/closed fingers
-      const palmLen = Math.hypot(hand.middleMcp.x - hand.wrist.x, hand.middleMcp.y - hand.wrist.y);
-      const lionScale = Math.max(0.85, Math.min(3.5, palmLen / 46));
-
-      lion.root.visible = true;
-      lion.root.position.set(hx, hy, 0);
-      lion.root.scale.setScalar(lionScale);
-
-      let xAxis: THREE.Vector3;
-      if (faceTarget) {
-        xAxis = new THREE.Vector3(faceTarget.x - hx, wy(faceTarget.y) - hy, 0.25).normalize();
-      } else {
-        xAxis = new THREE.Vector3(
-          hand.middleMcp3D.x - hand.wrist3D.x,
-          -(hand.middleMcp3D.y - hand.wrist3D.y),
-          (hand.middleMcp3D.z - hand.wrist3D.z) * 1.2
-        ).normalize();
-      }
-      const refSide = new THREE.Vector3(
-        hand.indexMcp3D.x - hand.pinkyMcp3D.x,
-        -(hand.indexMcp3D.y - hand.pinkyMcp3D.y),
-        (hand.indexMcp3D.z - hand.pinkyMcp3D.z) * 1.2
-      ).normalize();
-
-      let yAxis = new THREE.Vector3().crossVectors(refSide, xAxis);
-      if (yAxis.lengthSq() < 0.001) yAxis.set(0, 1, 0);
-      else yAxis.normalize();
-      const zAxis = new THREE.Vector3().crossVectors(xAxis, yAxis).normalize();
-
-      const m = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis);
-      lion.root.quaternion.setFromRotationMatrix(m);
-      lion.jaw.rotation.z = jawAngle;
+  private makePose(): SwordPose {
+    return {
+      valid: false, hx: 0, hy: 0, tx: 0, ty: 0, length: 0, ref: 60,
+      x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0), z: new THREE.Vector3(0, 0, 1),
+      q: new THREE.Quaternion(),
     };
+  }
 
-    // Right Hand -> Red Lion (Voltron Right Arm)
-    if (frame.state === 'WIELDING' && this.swordGroup.visible) {
-      const s = frame.handScale || 1;
-      this.redLion.root.visible = true;
-      this.redLion.root.position.copy(this.swordGroup.position);
-      this.redLion.root.quaternion.copy(this.swordGroup.quaternion);
-      this.redLion.root.scale.setScalar(s * 2.05);
-      this.redLion.jaw.rotation.z = -0.28;
-    } else if (frame.rightHand) {
-      applyHand3DPose(this.redLion, frame.rightHand, roaring && frame.leftHand ? frame.leftHand.palmCenter : null);
-    } else {
-      this.redLion.root.visible = false;
+  private copyPose(dst: SwordPose, src: SwordPose): void {
+    dst.valid = src.valid;
+    dst.hx = src.hx; dst.hy = src.hy; dst.tx = src.tx; dst.ty = src.ty;
+    dst.length = src.length; dst.ref = src.ref;
+    dst.x.copy(src.x); dst.y.copy(src.y); dst.z.copy(src.z); dst.q.copy(src.q);
+  }
+
+  private refOf(frame: GestureFrame): number {
+    const r = num(frame.refScale, 0);
+    return r > 8 ? r : 0.09 * Math.min(this.width, this.height);
+  }
+
+  /** screen px (Y down) -> world px (Y up), tolerant of missing fields */
+  private worldPt(p: { x: number; y: number } | null | undefined, dx: number, dy: number): { x: number; y: number } {
+    if (!p) return { x: dx, y: dy };
+    return { x: num(p.x, dx), y: this.height - num(p.y, this.height - dy) };
+  }
+
+  private handPalm(h: HandPoint | null | undefined): { x: number; y: number } | null {
+    if (!h || !h.palmCenter) return null;
+    return { x: num(h.palmCenter.x, 0), y: num(h.palmCenter.y, 0) };
+  }
+
+  private syncTheme(theme: ThemeConfig, summonStyle?: SummonStyle): void {
+    const isHesman = theme.id === 'hesman';
+    const style: SummonStyle = summonStyle === 'parallel' ? 'parallel' : 'kiss';
+    const nextKey = isHesman ? 'hesman' : `voltron:${style}`;
+    if (nextKey === this.themeKey) return;
+    this.themeId = theme.id;
+    this.themeKey = nextKey;
+
+    this.cCore.set(theme.coreColor);
+    this.cMid.set(theme.innerPlasma);
+    this.cOuter.set(theme.outerGlow);
+    this.cStream.set(theme.streamPlasma);
+    this.cAccent.set(theme.accentSpark);
+    this.cLightning.set(theme.lightningColor);
+
+    const isParallel = !isHesman && style === 'parallel';
+    if (isParallel) {
+      // Legendary Greatsword: brighter white-gold core + radiant gold-cyan plasma aura
+      this.cCore.setRGB(1.42, 1.36, 1.15);
+      this.cMid.setRGB(1.32, 0.94, 0.24);
+      this.cOuter.setRGB(0.32, 1.15, 1.42);
+      this.cAccent.setRGB(1.15, 0.85, 0.25);
+    } else if (isHesman) {
+      // Hesman Light Sword: pure radiant white-cyan core + crisp blue-cyan aura + golden lightning
+      this.cCore.setRGB(1.22, 1.42, 1.52);
+      this.cMid.set('#14dcff');
+      this.cOuter.set('#0066ff');
+      this.cLightning.set('#ffe64d');
     }
 
-    // Left Hand -> Green Lion (Voltron Left Arm)
-    if (frame.leftHand) {
-      applyHand3DPose(this.greenLion, frame.leftHand, roaring && frame.rightHand ? frame.rightHand.palmCenter : null);
-    } else {
-      this.greenLion.root.visible = false;
+    this.voltronHilt.visible = !isHesman;
+    this.hesmanHilt.visible = isHesman;
+    const targetGeo = isHesman ? this.bladeHesmanGeo : this.bladeVoltronGeo;
+    if (this.bladeSolid.geometry !== targetGeo) {
+      this.bladeSolid.geometry = targetGeo;
+    }
+    this.bladeSolidMat.color.setHex(isHesman ? 0xdff5ff : isParallel ? 0xa4b6cc : 0x8d9bb0);
+    this.bladeMat.uniforms.uSlimTip.value = isHesman ? 1 : 0;
+
+    if (this.voltronGemMat) {
+      this.voltronGemMat.color.setRGB(
+        isParallel ? 1.2 : 0.5,
+        isParallel ? 3.4 : 2.4,
+        isParallel ? 4.2 : 3.0
+      );
+    }
+    if (!this.prevWielding) {
+      this.parallelK = isParallel ? 1 : 0;
+      this.applyVoltronHiltStyle(this.parallelK);
+    }
+
+    (this.sparkMat.uniforms.uColor.value as THREE.Color).copy(this.cAccent);
+    (this.boltMat.uniforms.uColor.value as THREE.Color).copy(this.cLightning);
+    (this.boltMat.uniforms.uHotColor.value as THREE.Color).set(isHesman ? '#fff2a6' : '#ffffff');
+    (this.starburstMat.uniforms.uCoreColor.value as THREE.Color).copy(this.cCore);
+    (this.starburstMat.uniforms.uRayColor.value as THREE.Color).copy(this.cMid);
+    (this.starburstMat.uniforms.uOuterColor.value as THREE.Color).copy(this.cOuter);
+    (this.streamMat.uniforms.uCoreColor.value as THREE.Color).copy(this.cCore);
+    (this.bladeMat.uniforms.uCoreColor.value as THREE.Color).copy(this.cCore);
+    (this.bladeMat.uniforms.uMidColor.value as THREE.Color).copy(this.cMid);
+    (this.bladeMat.uniforms.uOuterColor.value as THREE.Color).copy(this.cOuter);
+    (this.tipFlareMat.uniforms.uTint.value as THREE.Color).copy(this.cMid);
+    (this.hiltFlareMat.uniforms.uTint.value as THREE.Color).copy(this.cOuter);
+    (this.trailMat.uniforms.uPrimary.value as THREE.Color).copy(this.cMid);
+    (this.trailMat.uniforms.uSecondary.value as THREE.Color).copy(this.cOuter);
+    (this.ultBeamMat.uniforms.uCoreColor.value as THREE.Color).copy(this.cCore);
+    (this.ultBeamMat.uniforms.uMidColor.value as THREE.Color).copy(this.cMid);
+    (this.ultBeamMat.uniforms.uOuterColor.value as THREE.Color).copy(this.cOuter);
+    for (const s of this.slashes) {
+      (s.mat.uniforms.uCoreColor.value as THREE.Color).copy(this.cCore);
+      (s.mat.uniforms.uMidColor.value as THREE.Color).copy(this.cMid);
+      (s.mat.uniforms.uOuterColor.value as THREE.Color).copy(this.cOuter);
     }
   }
 
-  private updateTrail(dt: number, hiltW: THREE.Vector3, tipW: THREE.Vector3): void {
-    this.trail.unshift({
-      hilt: hiltW.clone(),
-      tip: tipW.clone(),
-      age: 0,
-    });
-    for (let i = this.trail.length - 1; i >= 0; i--) {
-      this.trail[i].age += dt;
-      if (this.trail.length > TRAIL_SAMPLES) {
-        this.trail.pop();
+  private showStarburst(x: number, y: number, size: number, intensity: number): void {
+    this.starburstMesh.visible = true;
+    this.starburstMesh.position.set(x, y, 0);
+    this.starburstMesh.scale.set(size, size, 1);
+    this.starburstMat.uniforms.uIntensity.value = intensity;
+  }
+
+  private showFlare(
+    mesh: THREE.Mesh, mat: THREE.ShaderMaterial,
+    x: number, y: number, z: number, size: number, intensity: number, tint: THREE.Color
+  ): void {
+    mesh.visible = true;
+    mesh.position.set(x, y, z);
+    mesh.scale.set(size, size, 1);
+    mat.uniforms.uIntensity.value = intensity;
+    (mat.uniforms.uTint.value as THREE.Color).copy(tint);
+  }
+
+  /** world-space point on the blade axis at normalized t (0 = hilt, 1 = tip) */
+  private bladePoint(p: SwordPose, t: number, out: THREE.Vector3): THREE.Vector3 {
+    const f = Math.hypot(p.x.x, p.x.y);
+    const total = p.length / Math.max(0.4, f);
+    return out.set(p.hx + p.x.x * total * t, p.hy + p.x.y * total * t, p.x.z * total * t);
+  }
+
+  /** Orthonormal sword basis: +X blade, +Z biased toward the camera so the broad face is visible. */
+  private fillPose(p: SwordPose, frame: GestureFrame, hilt: { x: number; y: number }, tip: { x: number; y: number }, ref: number): void {
+    let dx = tip.x - hilt.x;
+    let dy = tip.y - hilt.y;
+    let l = Math.hypot(dx, dy);
+    if (l < 1) {
+      const a = num(frame.angle, 0);
+      dx = Math.cos(a);
+      dy = -Math.sin(a);
+      l = 1;
+    }
+    const d3 = frame.dir3D;
+    const m = d3 ? Math.min(1, Math.max(0.15, Math.hypot(num(d3.x, 1), num(d3.y, 0)))) : 1;
+    const zc = d3 ? num(d3.z, 0) * 0.6 : 0;
+    p.x.set((dx / l) * m, (dy / l) * m, zc).normalize();
+
+    // preferred: broad face toward camera
+    this.v1.set(0, 0, 1).addScaledVector(p.x, -p.x.z);
+    if (this.v1.lengthSq() < 1e-4) this.v1.set(0, 1, 0);
+    this.v1.normalize();
+    // wrist roll from up3D blended in
+    const u3 = frame.up3D;
+    if (u3) {
+      this.v2.set(num(u3.x, 0), -num(u3.y, 0), num(u3.z, 1));
+      this.v2.crossVectors(p.x, this.v2);
+      if (this.v2.lengthSq() > 1e-4) {
+        this.v2.normalize();
+        if (this.v2.dot(this.v1) < 0) this.v2.negate();
+        this.v1.multiplyScalar(0.7).addScaledVector(this.v2, 0.3);
+      }
+    }
+    this.v1.addScaledVector(p.x, -this.v1.dot(p.x)).normalize();
+    p.z.copy(this.v1);
+    p.y.crossVectors(p.z, p.x).normalize();
+    this.mA.makeBasis(p.x, p.y, p.z);
+    p.q.setFromRotationMatrix(this.mA);
+    p.hx = hilt.x; p.hy = hilt.y; p.tx = tip.x; p.ty = tip.y;
+    p.length = Math.max(num(frame.length, l), ref * 2);
+    p.ref = ref;
+    p.valid = true;
+  }
+
+  private updateSword(
+    frame: GestureFrame, pose: SwordPose, ref: number, u: number,
+    swingN: number, dismissP: number, ultCharge: number, ultReady: boolean, sdt: number, dt: number
+  ): void {
+    const g = this.swordGroup;
+    g.visible = true;
+    g.position.set(pose.hx, pose.hy, 0);
+    g.quaternion.copy(pose.q);
+
+    const isHesman = this.themeId === 'hesman';
+    const isParallel = !isHesman && frame.summonStyle === 'parallel';
+    this.parallelK += ((isParallel ? 1 : 0) - this.parallelK) * expo(dt, 14);
+    if (!isHesman) this.applyVoltronHiltStyle(this.parallelK);
+
+    const hiltOff = (this.lionsEnabled ? 40 : 0) * u;
+    const bladeStart = (this.lionsEnabled ? 76 : 36) * u;
+    const f = Math.hypot(pose.x.x, pose.x.y);
+    const total = pose.length / Math.max(0.4, f);
+    const bladeLen = Math.max(total * 0.5, total - bladeStart);
+    const widthMul = isHesman ? 0.72 : 1 + 0.22 * this.parallelK;
+    const W = Math.max(pose.length * 0.1, 16) * widthMul;
+    const T = W * (isHesman ? 0.2 : 0.22);
+    const rev = this.reveal;
+    const ultGlow = ultReady ? 0.85 + 0.15 * Math.sin(this.time * 10) : ultCharge;
+
+    const pop = 0.55 + 0.45 * easeOut3(this.formClock / 0.18);
+    this.hiltRoot.scale.set(
+      u * pop * (1 + 0.1 * this.parallelK),
+      u * pop * (1 + 0.14 * this.parallelK),
+      u * pop
+    );
+    this.hiltRoot.position.set(hiltOff, 0, 0);
+    if (isHesman && this.hesmanGemMat) {
+      const gemPulse = 1 + 0.18 * Math.sin(this.time * 7) + 0.35 * ultCharge;
+      this.hesmanGemMat.color.copy(this.hesmanGemBase).multiplyScalar(gemPulse);
+    }
+
+    const flick = 1 - dismissP * (0.3 + 0.35 * Math.sin(this.time * 42)) + 0.05 * Math.sin(this.time * 31);
+    this.bladeSolid.position.set(bladeStart, 0, 0);
+    this.bladeSolid.scale.set(Math.max(bladeLen * rev, 0.01), W, T);
+    const hotCol = this.cA.copy(this.cMid).lerp(this.cCore, Math.min(1, (isHesman ? 0.4 : 0) + this.heat + ultCharge * 0.65));
+    this.bladeSolidMat.emissive.copy(hotCol);
+    this.bladeSolidMat.emissiveIntensity =
+      (0.35 + this.heat * 1.2 + swingN * 0.4 + ultGlow * 1.35) * flick * (isParallel ? 1.15 : 1);
+
+    // aura plane rotated about the blade axis so it always faces the camera
+    this.v1.set(this.camera.position.x - pose.hx, this.camera.position.y - pose.hy, this.camera.position.z);
+    this.qa.copy(pose.q).invert();
+    this.v1.applyQuaternion(this.qa);
+    this.bladeGlow.rotation.set(Math.atan2(-this.v1.y, this.v1.z), 0, 0);
+    this.bladeGlow.position.set(bladeStart, 0, 0);
+    const frac = isHesman ? 0.31 : 0.34;
+    this.bladeGlow.scale.set(Math.max(bladeLen * rev, 0.01), W / frac, 1);
+    const bu = this.bladeMat.uniforms;
+    bu.uHeat.value = Math.min(1, this.heat + ultCharge * 0.55);
+    bu.uBladeFrac.value = frac;
+    bu.uFlicker.value = flick;
+    bu.uIntensity.value = (0.5 + this.heat * 0.35 + swingN * 0.2 + ultGlow * 0.55) * (isParallel ? 1.18 : 1);
+
+    // flares at guard and revealed tip
+    const reach = (bladeStart + bladeLen * rev) / total;
+    const tipX = pose.hx + pose.x.x * total * reach;
+    const tipY = pose.hy + pose.x.y * total * reach;
+    const tipSize =
+      ref *
+      (3.4 + swingN * 1.3 + this.heat * 1.6 + ultGlow * 1.5) *
+      (0.94 + Math.sin(this.time * 18) * 0.06) *
+      (0.4 + 0.6 * clamp01(rev * 3));
+    this.showFlare(
+      this.tipFlareMesh,
+      this.tipFlareMat,
+      tipX,
+      tipY,
+      30,
+      tipSize,
+      1 + swingN * 0.3 + this.heat * 0.6 + ultGlow * 0.65,
+      this.cMid
+    );
+    const gx = pose.hx + pose.x.x * bladeStart;
+    const gy = pose.hy + pose.x.y * bladeStart;
+    this.showFlare(
+      this.hiltFlareMesh,
+      this.hiltFlareMat,
+      gx,
+      gy,
+      30,
+      ref * (2.4 + ultGlow * 1.1),
+      0.7 + this.heat * 0.6 + ultGlow * 0.55,
+      this.cOuter
+    );
+
+    // lightning crawling along the blade
+    if (rev > 0.3) {
+      const chance = 0.5 + swingN * 0.4 + this.heat * 0.4 + ultCharge * 0.45;
+      if (isHesman) {
+        this.addBolt(gx, gy, 6, tipX, tipY, 6, ref * (0.22 + swingN * 0.2 + ultCharge * 0.22), ref * 0.052, 0.96, 17);
+        if ((this.boltSeed & 3) / 3 < chance + 0.25) {
+          this.addBolt(gx, gy, 6, tipX, tipY, 6, ref * (0.28 + swingN * 0.22 + ultCharge * 0.22), ref * 0.044, 0.88, 73);
+        }
+        if (swingN > 0.2 || this.heat > 0.2 || ultCharge > 0.15 || (this.boltSeed & 1) === 0) {
+          const midX = (gx + tipX) * 0.5;
+          const midY = (gy + tipY) * 0.5;
+          this.addBolt(midX, midY, 6, tipX, tipY, 6, ref * (0.26 + swingN * 0.2), ref * 0.04, 0.82, 139);
+        }
+      } else if ((this.boltSeed & 3) / 3 < chance) {
+        this.addBolt(gx, gy, 6, tipX, tipY, 6, ref * (0.2 + swingN * 0.2 + ultCharge * 0.2), ref * 0.05, 0.9);
       }
     }
 
-    if (this.trail.length < 2) return;
-    this.trailMesh.visible = true;
+    // sparks shed along the blade
+    const along = (): { x: number; y: number } => {
+      const t = bladeStart / total + Math.random() * (reach - bladeStart / total);
+      return { x: pose.hx + pose.x.x * total * t, y: pose.hy + pose.x.y * total * t };
+    };
+    this.sparks.emit('blade', 14 + 70 * swingN + 80 * this.heat, sdt, () => {
+      const p = along();
+      this.sparks.burst(p.x, p.y, 1, (200 + swingN * 360) * (ref / 65), {
+        width: Math.max(2.2, ref * 0.045), life: 0.5, ambient: true, grav: ref * 7,
+      });
+    });
 
-    for (let i = 0; i < TRAIL_SAMPLES; i++) {
-      const sample = this.trail[Math.min(i, this.trail.length - 1)];
-      const idx = i * 6;
-      this.trailPositions[idx + 0] = sample.hilt.x;
-      this.trailPositions[idx + 1] = sample.hilt.y;
-      this.trailPositions[idx + 2] = sample.hilt.z;
-      this.trailPositions[idx + 3] = sample.tip.x;
-      this.trailPositions[idx + 4] = sample.tip.y;
-      this.trailPositions[idx + 5] = sample.tip.z;
+    // inward-drawn particles along the blade while charging/holding Ultimate
+    if (ultCharge > 0 && rev > 0.3) {
+      const rate = (38 + 92 * ultCharge) * (ultReady ? 1.25 : 1);
+      this.sparks.emit('ultAttract', rate, sdt, () => {
+        const p = along();
+        this.sparks.spawnAttracted(
+          p.x,
+          p.y,
+          ref * (1.2 + 1.8 * ultCharge),
+          0.34,
+          Math.max(2.2, ref * (0.042 + 0.015 * ultCharge))
+        );
+      });
+    }
+    void dt;
+    void frame;
+  }
+
+  private pushTrailSample(
+    ix: number, iy: number, iz: number,
+    tx: number, ty: number, tz: number,
+    age: number
+  ): void {
+    this.trailHead = (this.trailHead + 1) % TRAIL_BUF;
+    const s = this.trailBuf[this.trailHead];
+    s.ix = ix;
+    s.iy = iy;
+    s.iz = iz;
+    s.tx = tx;
+    s.ty = ty;
+    s.tz = tz;
+    s.age = age;
+    this.trailCount = Math.min(this.trailCount + 1, TRAIL_BUF);
+  }
+
+  private hiltTrailUpdate(pose: SwordPose, sdt: number, swingN: number): void {
+    // age samples (sim time) and drop expired ones
+    for (let i = 0; i < this.trailCount; i++) {
+      this.trailBuf[(this.trailHead - i + TRAIL_BUF) % TRAIL_BUF].age += sdt;
+    }
+    while (this.trailCount > 0 && this.trailBuf[(this.trailHead - this.trailCount + 1 + TRAIL_BUF) % TRAIL_BUF].age > TRAIL_LIFE) {
+      this.trailCount--;
+    }
+    if (this.trailCount === 0) {
+      this.hasLastTrail = false;
+    }
+
+    if (sdt > 0) {
+      if (this.reveal > 0.8 && !this.dismissing) {
+        const xyLen = Math.hypot(pose.x.x, pose.x.y);
+        const total = pose.length / Math.max(0.4, xyLen);
+        const curTotal = xyLen * total;
+        const curZ = pose.x.z * total;
+        const curTx = pose.hx + pose.x.x * total;
+        const curTy = pose.hy + pose.x.y * total;
+        const last = this.trailBuf[this.trailHead];
+        const moved = this.trailCount === 0 ? 99 : Math.hypot(curTx - last.tx, curTy - last.ty);
+
+        if (moved > 1.5) {
+          const curInnerFrac = 0.5 - 0.3 * clamp01(swingN);
+          const curAngle = Math.atan2(pose.x.y, pose.x.x);
+          let dAngle = curAngle - this.lastTrailAngle;
+          while (dAngle > Math.PI) dAngle -= Math.PI * 2;
+          while (dAngle < -Math.PI) dAngle += Math.PI * 2;
+
+          if (this.hasLastTrail && Math.abs(dAngle) > 0.14) {
+            const steps = Math.min(8, Math.max(2, Math.ceil(Math.abs(dAngle) / 0.10)));
+            for (let k = 1; k <= steps; k++) {
+              const f = k / steps;
+              const hx = this.lastTrailHx + (pose.hx - this.lastTrailHx) * f;
+              const hy = this.lastTrailHy + (pose.hy - this.lastTrailHy) * f;
+              const tot = this.lastTrailTotal + (curTotal - this.lastTrailTotal) * f;
+              const innerFrac = this.lastTrailInnerFrac + (curInnerFrac - this.lastTrailInnerFrac) * f;
+              const zTip = this.lastTrailZ + (curZ - this.lastTrailZ) * f;
+              const a = this.lastTrailAngle + dAngle * f;
+              const ca = Math.cos(a);
+              const sa = Math.sin(a);
+              this.pushTrailSample(
+                hx + ca * tot * innerFrac,
+                hy + sa * tot * innerFrac,
+                zTip * innerFrac,
+                hx + ca * tot,
+                hy + sa * tot,
+                zTip,
+                sdt * (1 - f)
+              );
+            }
+          } else {
+            this.pushTrailSample(
+              pose.hx + pose.x.x * total * curInnerFrac,
+              pose.hy + pose.x.y * total * curInnerFrac,
+              curZ * curInnerFrac,
+              curTx,
+              curTy,
+              curZ,
+              0
+            );
+          }
+
+          this.lastTrailAngle = curAngle;
+          this.lastTrailHx = pose.hx;
+          this.lastTrailHy = pose.hy;
+          this.lastTrailTotal = curTotal;
+          this.lastTrailInnerFrac = curInnerFrac;
+          this.lastTrailZ = curZ;
+          this.hasLastTrail = true;
+        }
+      } else {
+        this.hasLastTrail = false;
+      }
+    }
+    const target = clamp01((swingN - 0.12) / 0.4);
+    this.trailK += (target - this.trailK) * expo(sdt, 18);
+    if (this.trailCount < 2 || this.trailK < 0.02) {
+      this.trailMesh.visible = false;
+      return;
+    }
+    this.trailMesh.visible = true;
+    this.trailMat.uniforms.uOpacity.value = 0.12 + 0.3 * this.trailK;
+
+    const n = this.trailCount;
+    const tmp = this.trailTmp;
+    const at = (idx: number, o: number): void => {
+      const c = Math.min(Math.max(idx, 0), n - 1);
+      const s = this.trailBuf[(this.trailHead - c + TRAIL_BUF) % TRAIL_BUF];
+      tmp[o] = s.ix; tmp[o + 1] = s.iy; tmp[o + 2] = s.iz;
+      tmp[o + 3] = s.tx; tmp[o + 4] = s.ty; tmp[o + 5] = s.tz;
+      tmp[o + 6] = s.age;
+    };
+    for (let i = 0; i < TRAIL_OUT; i++) {
+      const sIdx = (i / (TRAIL_OUT - 1)) * (n - 1);
+      const i1 = Math.floor(sIdx);
+      const tt = sIdx - i1;
+      at(i1 - 1, 0); at(i1, 7); at(i1 + 1, 14); at(i1 + 2, 21);
+      const cr = (c: number): number => {
+        const p0 = tmp[c], p1 = tmp[7 + c], p2 = tmp[14 + c], p3 = tmp[21 + c];
+        return 0.5 * (2 * p1 + (-p0 + p2) * tt + (2 * p0 - 5 * p1 + 4 * p2 - p3) * tt * tt + (-p0 + 3 * p1 - 3 * p2 + p3) * tt * tt * tt);
+      };
+      const o = i * 6;
+      this.trailPos[o] = cr(0); this.trailPos[o + 1] = cr(1); this.trailPos[o + 2] = cr(2);
+      this.trailPos[o + 3] = cr(3); this.trailPos[o + 4] = cr(4); this.trailPos[o + 5] = cr(5);
+      const age = clamp01((tmp[13] + (tmp[20] - tmp[13]) * tt) / TRAIL_LIFE);
+      this.trailUv[i * 4] = 0; this.trailUv[i * 4 + 1] = age;
+      this.trailUv[i * 4 + 2] = 1; this.trailUv[i * 4 + 3] = age;
     }
     this.trailGeo.attributes.position.needsUpdate = true;
+    this.trailGeo.attributes.uv.needsUpdate = true;
   }
 
-  private updateLightning(active: boolean, a: THREE.Vector3, b: THREE.Vector3, jitter: number): void {
-    if (!active) {
-      this.lightningLines.visible = false;
-      return;
+  private stepBolts(sdt: number): void {
+    this.boltTimer -= sdt;
+    if (this.boltTimer <= 0) {
+      this.boltTimer = 1 / 30;
+      this.boltSeed = (Math.random() * 0xffffff) | 0;
     }
-    this.lightningLines.visible = true;
+  }
 
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const dz = b.z - a.z;
+  /** Jagged bolt with side branches, thickness in px. Shape is stable between seed changes (30 Hz). */
+  private addBolt(
+    ax: number, ay: number, az: number, bx: number, by: number, bz: number,
+    jitter: number, width: number, alpha: number, seedOffset = 0
+  ): void {
+    const rnd = mulberry(this.boltSeed + seedOffset + ((ax * 7 + ay * 13) | 0));
+    const dx = bx - ax;
+    const dy = by - ay;
     const len = Math.hypot(dx, dy) || 1;
     const nx = -dy / len;
     const ny = dx / len;
-
-    let segIdx = 0;
-    const mainSteps = 14;
-    let prevX = a.x;
-    let prevY = a.y;
-    let prevZ = a.z;
-
-    for (let i = 1; i <= mainSteps && segIdx < MAX_LIGHTNING_SEGS; i++) {
-      const t = i / mainSteps;
-      const offset = i === mainSteps ? 0 : (Math.random() - 0.5) * 2 * jitter;
-      const px = a.x + dx * t + nx * offset;
-      const py = a.y + dy * t + ny * offset;
-      const pz = a.z + dz * t;
-
-      this.writeLineSeg3D(this.lightningPositions, segIdx++, prevX, prevY, prevZ, px, py, pz);
-
-      if (i < mainSteps && Math.random() < 0.35 && segIdx < MAX_LIGHTNING_SEGS) {
-        const bAng = Math.atan2(py - prevY, px - prevX) + (Math.random() - 0.5) * 1.5;
-        const bLen = 16 + Math.random() * 34;
-        this.writeLineSeg3D(
-          this.lightningPositions,
-          segIdx++,
-          px,
-          py,
-          pz,
-          px + Math.cos(bAng) * bLen,
-          py + Math.sin(bAng) * bLen,
-          pz
-        );
+    const steps = Math.max(8, Math.min(16, Math.round(len / (width * 14 + 14))));
+    const w = Math.max(width, 2.5);
+    let px = ax;
+    let py = ay;
+    let pz = az;
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const off = i === steps ? 0 : (rnd() - 0.5) * 2 * jitter;
+      const x = ax + dx * t + nx * off;
+      const y = ay + dy * t + ny * off;
+      const z = az + (bz - az) * t;
+      this.boltBatch.segment(px, py, pz, x, y, z, w, w, alpha, 1);
+      if (i < steps && rnd() < 0.3 && !this.boltBatch.full) {
+        const ang = Math.atan2(y - py, x - px) + (rnd() - 0.5) * 1.6;
+        const bl = jitter * (0.8 + rnd() * 1.6);
+        this.boltBatch.segment(x, y, z, x + Math.cos(ang) * bl, y + Math.sin(ang) * bl, z, w * 0.7, w * 0.25, alpha * 0.8, 1);
       }
-      prevX = px;
-      prevY = py;
-      prevZ = pz;
+      px = x;
+      py = y;
+      pz = z;
     }
-
-    this.lightningGeo.setDrawRange(0, segIdx * 2);
-    this.lightningGeo.attributes.position.needsUpdate = true;
   }
 
-  private spawnSparks(x: number, y: number, count: number, maxSpeed: number): void {
-    for (let i = 0; i < count; i++) {
-      if (this.sparks.length >= MAX_SPARKS) break;
-      const ang = Math.random() * Math.PI * 2;
-      const spd = 120 + Math.random() * maxSpeed;
-      this.sparks.push({
-        x,
-        y,
-        px: x,
-        py: y,
-        vx: Math.cos(ang) * spd,
-        vy: Math.sin(ang) * spd,
-        life: 0.22 + Math.random() * 0.35,
-        maxLife: 0.57,
+  private spawnShockwave(x: number, y: number, radius: number, col: THREE.Color, life: number, thick: number, alpha: number): void {
+    let slot = this.shocks.find((s) => !s.active);
+    if (!slot) {
+      slot = this.shocks.reduce((a, b) => (a.life < b.life ? a : b));
+    }
+    slot.active = true;
+    slot.life = life;
+    slot.maxLife = life;
+    slot.radius = radius;
+    slot.mesh.visible = true;
+    slot.mesh.position.set(x, y, 28);
+    slot.mesh.scale.set(radius * 2, radius * 2, 1);
+    (slot.mat.uniforms.uColor.value as THREE.Color).copy(col);
+    slot.mat.uniforms.uThick.value = thick;
+    slot.mat.uniforms.uAlpha.value = alpha;
+    slot.mat.uniforms.uProgress.value = 0;
+  }
+
+  private updateShockwaves(sdt: number): void {
+    for (const s of this.shocks) {
+      if (!s.active) continue;
+      s.life -= sdt;
+      if (s.life <= 0) {
+        s.active = false;
+        s.mesh.visible = false;
+        continue;
+      }
+      s.mat.uniforms.uProgress.value = 1 - s.life / s.maxLife;
+    }
+  }
+
+  private spawnSlashMark(
+    fx: number, fy: number, tx: number, ty: number, dx: number, dy: number, power: number, ref: number,
+    isUltimate = false,
+    opts?: { maxLife?: number; widthMul?: number; headClock?: number; hold?: number; z?: number }
+  ): void {
+    const slot = this.slashes.find((s) => !s.active) ?? this.slashes.reduce((a, b) => (a.age > b.age ? a : b));
+    const cx = (fx + tx) * 0.5;
+    const cy = (fy + ty) * 0.5;
+    const diag = Math.hypot(this.width, this.height);
+    const length = isUltimate
+      ? diag * 1.5
+      : Math.min(diag * 0.9, Math.max(Math.hypot(tx - fx, ty - fy) * 1.7, ref * 7));
+    const width = (isUltimate ? ref * 2.2 : ref * (0.55 + 0.25 * power)) * (opts?.widthMul ?? 1);
+    slot.active = true;
+    slot.age = 0;
+    slot.maxLife = opts?.maxLife ?? (isUltimate ? 0.9 : 0.6);
+    slot.headClock = opts?.headClock ?? (isUltimate ? 0.04 : 0);
+    slot.isUltimate = isUltimate;
+    slot.mesh.visible = true;
+    slot.mesh.position.set(cx, cy, opts?.z ?? (isUltimate ? 29 : 26));
+    slot.mesh.rotation.set(0, 0, Math.atan2(dy, dx));
+    slot.mesh.scale.set(length, width, 1);
+    slot.mat.uniforms.uPower.value = power;
+    slot.mat.uniforms.uProgress.value = 0;
+    slot.mat.uniforms.uHold.value = opts?.hold ?? 0;
+    slot.mat.uniforms.uHead.value = isUltimate ? Math.min(1.2, slot.headClock * 14) : 0;
+  }
+
+  private updateSlashMarks(sdt: number, dt: number): void {
+    for (const s of this.slashes) {
+      if (!s.active) continue;
+      s.age += sdt;
+      s.headClock += s.isUltimate ? dt : sdt;
+      if (s.age >= s.maxLife) {
+        s.active = false;
+        s.mesh.visible = false;
+        continue;
+      }
+      s.mat.uniforms.uProgress.value = s.age / s.maxLife;
+      s.mat.uniforms.uHead.value = Math.min(1.2, s.headClock * 14);
+    }
+  }
+
+  private triggerDirectionalUltimate(
+    frame: GestureFrame,
+    hilt: { x: number; y: number },
+    tip: { x: number; y: number },
+    ref: number,
+    k: number,
+    motion: number,
+    cfg: {
+      hitStop: number;
+      shake: number;
+      chroma: number;
+      flash: number;
+      preferDir: boolean;
+      defaultDx: number;
+      defaultDy: number;
+      slashPower: number;
+      slashWidthMul: number;
+      slashLife: number;
+      beamWidthMul: number;
+      beamLife: number;
+      beamTaper: number;
+      shockDelay: number;
+      outerShockRadiusMul: number;
+      sparkSpeed: number;
+      spanMul: number;
+      spread: number;
+    }
+  ): void {
+    this.hitStop = Math.max(this.hitStop, cfg.hitStop);
+    this.speedlines = Math.max(this.speedlines, this.reducedMotion ? 0.35 : 1);
+    this.shake = Math.max(this.shake, cfg.shake * k * motion);
+    this.chroma = Math.max(this.chroma, cfg.chroma * motion);
+    this.flash = Math.max(this.flash, cfg.flash * motion);
+    this.heat = 1;
+    this.frameSlashKind = 'ULTIMATE';
+    this.crossGlowActive = false;
+
+    const s = frame.slash;
+    const midX = (hilt.x + tip.x) * 0.5;
+    const midY = (hilt.y + tip.y) * 0.5;
+    const from = s ? this.worldPt(s.from, midX, midY) : hilt;
+    const to = s ? this.worldPt(s.to, midX, midY) : tip;
+
+    const hasDir = !!(s && s.dir && Math.hypot(num(s.dir.x, 0), num(s.dir.y, 0)) > 0.1);
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    if ((cfg.preferDir || Math.hypot(dx, dy) < 20) && hasDir && s) {
+      dx = num(s.dir.x, cfg.defaultDx);
+      dy = -num(s.dir.y, -cfg.defaultDy);
+    } else if (Math.hypot(dx, dy) < 20) {
+      dx = cfg.defaultDx;
+      dy = cfg.defaultDy;
+    }
+    const dl = Math.hypot(dx, dy) || 1;
+    dx /= dl;
+    dy /= dl;
+
+    const cx = s ? (from.x + to.x) * 0.5 : this.width * 0.5;
+    const cy = s ? (from.y + to.y) * 0.5 : this.height * 0.5;
+    const diag = Math.hypot(this.width, this.height) * 1.45;
+
+    this.spawnUltimateBeam(cx, cy, dx, dy, diag, ref, {
+      widthMul: cfg.beamWidthMul,
+      life: cfg.beamLife,
+      taper: cfg.beamTaper,
+    });
+    this.spawnSlashMark(
+      cx - dx * diag * 0.5,
+      cy - dy * diag * 0.5,
+      cx + dx * diag * 0.5,
+      cy + dy * diag * 0.5,
+      dx,
+      dy,
+      cfg.slashPower,
+      ref,
+      true,
+      { widthMul: cfg.slashWidthMul, maxLife: cfg.slashLife }
+    );
+
+    const shockCx = s ? to.x : cx;
+    const shockCy = s ? to.y : cy;
+    const maxDim = Math.max(this.width, this.height);
+    this.spawnShockwave(shockCx, shockCy, maxDim * 0.44, this.cCore, 0.5, 0.08, 0.85);
+    this.pendingShocks.push({
+      delay: cfg.shockDelay,
+      x: shockCx,
+      y: shockCy,
+      radius: maxDim * cfg.outerShockRadiusMul,
+      color: this.cMid.clone(),
+      life: 0.58,
+      thick: 0.06,
+      alpha: 0.83,
+    });
+
+    this.sparks.burst(shockCx, shockCy, 110, cfg.sparkSpeed * k, {
+      width: 4.2 * k, life: 0.78, grav: ref * 5,
+    });
+    for (let i = -2; i <= 2; i++) {
+      const px = cx + dx * (i / 2) * cfg.spanMul;
+      const py = cy + dy * (i / 2) * cfg.spanMul;
+      this.sparks.burst(px, py, 16, 910 * k, {
+        width: 3.4 * k, life: 0.65, grav: ref * 5, dirX: dx, dirY: dy, spread: cfg.spread,
       });
     }
   }
 
-  private updateSparks(dt: number): void {
-    let segIdx = 0;
-    for (let i = this.sparks.length - 1; i >= 0; i--) {
-      const s = this.sparks[i];
-      s.life -= dt;
-      if (s.life <= 0) {
-        this.sparks.splice(i, 1);
-        continue;
-      }
-      s.px = s.x;
-      s.py = s.y;
-      s.vx *= Math.pow(0.94, dt * 60);
-      s.vy = s.vy * Math.pow(0.94, dt * 60) + 420 * dt;
-      s.x += s.vx * dt;
-      s.y += s.vy * dt;
-
-      if (segIdx < MAX_SPARKS) {
-        this.writeLineSeg(this.sparkPositions, segIdx++, s.px, s.py, s.x, s.y);
-      }
-    }
-    this.sparkGeo.setDrawRange(0, segIdx * 2);
-    this.sparkGeo.attributes.position.needsUpdate = true;
-  }
-
-  private spawnShockwave(x: number, y: number, maxScale: number, colorHex: string, maxLife: number): void {
-    const col = new THREE.Color(colorHex);
-    const mat = new THREE.MeshBasicMaterial({
-      color: col,
-      transparent: true,
-      opacity: 0.45,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    const mesh = new THREE.Mesh(this.shockwaveGeo, mat);
-    mesh.position.set(x, y, 28);
-    mesh.scale.set(10, 10, 1);
-    this.scene.add(mesh);
-    this.shockwaves.push({ mesh, life: maxLife, maxLife, maxScale });
-  }
-
-  private updateShockwaves(dt: number): void {
-    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
-      const sw = this.shockwaves[i];
-      sw.life -= dt;
-      if (sw.life <= 0) {
-        this.scene.remove(sw.mesh);
-        (sw.mesh.material as THREE.Material).dispose();
-        this.shockwaves.splice(i, 1);
-        continue;
-      }
-      const p = 1 - sw.life / sw.maxLife;
-      const scale = sw.maxScale * (1 - Math.pow(1 - p, 3));
-      sw.mesh.scale.set(scale, scale, 1);
-      (sw.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.9;
-    }
-  }
-
-  private writeLineSeg(arr: Float32Array, segIdx: number, x1: number, y1: number, x2: number, y2: number): void {
-    this.writeLineSeg3D(arr, segIdx, x1, y1, 0, x2, y2, 0);
-  }
-
-  private writeLineSeg3D(
-    arr: Float32Array,
-    segIdx: number,
-    x1: number,
-    y1: number,
-    z1: number,
-    x2: number,
-    y2: number,
-    z2: number
+  private spawnUltimateBeam(
+    cx: number, cy: number, dx: number, dy: number, diag: number, ref: number,
+    opts?: { widthMul?: number; life?: number; taper?: number }
   ): void {
-    const o = segIdx * 6;
-    arr[o + 0] = x1;
-    arr[o + 1] = y1;
-    arr[o + 2] = z1;
-    arr[o + 3] = x2;
-    arr[o + 4] = y2;
-    arr[o + 5] = z2;
+    this.ultBeamActive = true;
+    this.ultBeamAge = 0;
+    this.ultBeamLife = opts?.life ?? 0.9;
+    this.ultBeamBaseWidth = ref * 3.8 * (opts?.widthMul ?? 1);
+    this.ultBeamMesh.visible = true;
+    this.ultBeamMesh.position.set(cx, cy, 27);
+    this.ultBeamMesh.rotation.set(0, 0, Math.atan2(dy, dx));
+    this.ultBeamMesh.scale.set(diag * 1.55, this.ultBeamBaseWidth, 1);
+    this.ultBeamMat.uniforms.uTime.value = this.realTime;
+    this.ultBeamMat.uniforms.uTaper.value = opts?.taper ?? 0.15;
+    this.ultBeamMat.uniforms.uIntensity.value = 1.9;
+  }
+
+  private updateUltimateBeam(sdt: number): void {
+    if (!this.ultBeamActive) return;
+    this.ultBeamAge += sdt;
+    const life = this.ultBeamLife;
+    if (this.ultBeamAge >= life) {
+      this.ultBeamActive = false;
+      this.ultBeamMesh.visible = false;
+      return;
+    }
+    const p = this.ultBeamAge / life;
+    const fade = p < 0.25 ? 1 : Math.pow(Math.max(0, 1 - (p - 0.25) / 0.75), 1.4);
+    const expand = 1 + 0.35 * easeOut3(p);
+    this.ultBeamMat.uniforms.uTime.value = this.realTime;
+    this.ultBeamMat.uniforms.uIntensity.value = 1.9 * fade;
+    this.ultBeamMesh.scale.y = this.ultBeamBaseWidth * expand * (1 - 0.35 * p * p);
+  }
+
+  /** Draws the sword hand's fingers into a quarter-res canvas; returns whether the mask is usable. */
+  private updateMask(frame: GestureFrame, ref: number): boolean {
+    const ctx = this.maskCtx;
+    const lm = frame.rightHand?.landmarks;
+    if (!ctx || !lm || lm.length < 21) return false;
+    const mw = this.maskCanvas.width;
+    const mh = this.maskCanvas.height;
+    const sx = mw / this.width;
+    const sy = mh / this.height;
+    ctx.clearRect(0, 0, mw, mh);
+    ctx.strokeStyle = '#fff';
+    ctx.fillStyle = '#fff';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(2, ref * 0.34 * sx);
+    const chains = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
+    for (const c of chains) {
+      ctx.beginPath();
+      for (let i = 0; i < c.length; i++) {
+        const p = lm[c[i]];
+        if (!p) continue;
+        const x = num(p.x, 0) * sx;
+        const y = num(p.y, 0) * sy;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+    this.maskTex.needsUpdate = true;
+    return true;
+  }
+
+  // ------------------------------------------------------------------ lions
+
+  /**
+   * Build a stable 2.5D orthonormal lion basis: snout along +X (forward), top along +Y
+   * anchored to screen up (0, 1, 0) via Gram-Schmidt with smooth camera-+Z fallback near vertical
+   * so the lion head never flips 180° upside-down when twisting the wrist or gripping.
+   */
+  private handAxes(forward: THREE.Vector3): void {
+    this.handX.copy(forward);
+    if (this.handX.lengthSq() < 1e-6) this.handX.set(1, 0, 0);
+    this.handX.normalize();
+
+    const ay = Math.abs(this.handX.y);
+    const tVert = clamp01((ay - 0.84) / 0.12);
+    const kVert = tVert * tVert * (3 - 2 * tVert);
+    this.v1.set(0, 1 - kVert, kVert).normalize();
+
+    this.handY.copy(this.v1).addScaledVector(this.handX, -this.handX.dot(this.v1));
+    if (this.handY.lengthSq() < 1e-4) {
+      this.handY.set(0, 0, 1).addScaledVector(this.handX, -this.handX.z);
+    }
+    this.handY.normalize();
+
+    this.handZ.crossVectors(this.handX, this.handY).normalize();
+    this.handY.crossVectors(this.handZ, this.handX).normalize();
+  }
+
+  /** Smooth 2.5D forward direction from wrist -> middleMcp (world Y-up), with Z clamped to [-0.2, 0.2]. */
+  private smoothHandForward(
+    hand: HandPoint, ls: LionTrackState, ref: number, dt: number, out: THREE.Vector3
+  ): THREE.Vector3 {
+    const wx = num(hand.wrist?.x, 0);
+    const wy = num(hand.wrist?.y, 0);
+    const mx = num(hand.middleMcp?.x, wx);
+    const my = num(hand.middleMcp?.y, wy - 1);
+    const dx = mx - wx;
+    const dy = -(my - wy);
+    const len2D = Math.hypot(dx, dy);
+    const minLen2D = Math.max(4, ref * 0.12);
+
+    if (len2D >= minLen2D) {
+      const tx = dx / len2D;
+      const ty = dy / len2D;
+      if (!ls.init) {
+        ls.dirX = tx;
+        ls.dirY = ty;
+      } else {
+        const curAng = Math.atan2(ls.dirY, ls.dirX);
+        const tgtAng = Math.atan2(ty, tx);
+        let diff = tgtAng - curAng;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        const nextAng = curAng + diff * expo(dt, 18);
+        ls.dirX = Math.cos(nextAng);
+        ls.dirY = Math.sin(nextAng);
+      }
+    } else if (!ls.init) {
+      ls.dirX = 0;
+      ls.dirY = 1;
+    }
+
+    const w3 = hand.wrist3D;
+    const m3 = hand.middleMcp3D;
+    const rawZ = w3 && m3
+      ? ((num(m3.z, 0) - num(w3.z, 0)) * this.width) / Math.max(16, ref)
+      : 0;
+    const clampedZ = clamp(rawZ, -0.2, 0.2);
+    ls.dirZ = !ls.init ? clampedZ : ls.dirZ + (clampedZ - ls.dirZ) * expo(dt, 14);
+
+    return out.set(ls.dirX, ls.dirY, ls.dirZ).normalize();
+  }
+
+  private updateLion(
+    lion: LionRig, ls: LionTrackState, px: number, py: number,
+    forward: THREE.Vector3, scale: number, jawTarget: number, dt: number
+  ): void {
+    this.handAxes(forward);
+    this.mA.makeBasis(this.handX, this.handY, this.handZ);
+    this.qa.setFromRotationMatrix(this.mA);
+
+    lion.root.visible = true;
+    lion.root.position.set(px, py, 0);
+    lion.root.scale.setScalar(scale);
+
+    if (!ls.init) {
+      lion.root.quaternion.copy(this.qa);
+      ls.jaw = jawTarget;
+      ls.init = true;
+    } else {
+      lion.root.quaternion.slerp(this.qa, expo(dt, 14));
+      ls.jaw += (jawTarget - ls.jaw) * expo(dt, 12);
+    }
+    lion.jaw.rotation.z = ls.jaw;
+  }
+
+  private updateLions(
+    frame: GestureFrame, state: string, swordPose: SwordPose | null, ref: number, dt: number
+  ): void {
+    if (!this.lionsEnabled) {
+      this.redLion.root.visible = false;
+      this.greenLion.root.visible = false;
+      this.redLionState.init = false;
+      this.greenLionState.init = false;
+      this.smoothLionScale = 0;
+      return;
+    }
+
+    const roaring = state === 'CHARGING' || state === 'DRAWING' || state === 'READY_LOCK';
+    const charge = clamp01(num(frame.chargeProgress, 0));
+    const targetScale = (ref / 72) * 1.8;
+    if (this.smoothLionScale <= 0) {
+      this.smoothLionScale = targetScale;
+    } else {
+      this.smoothLionScale += (targetScale - this.smoothLionScale) * expo(dt, 8);
+    }
+    const lionScale = this.smoothLionScale;
+    const jawOpen = roaring ? -0.5 : -0.06;
+
+    // red = sword hand
+    const rh = frame.rightHand;
+    const lh = frame.leftHand;
+    if (swordPose) {
+      let fx: number;
+      let fy: number;
+      let rawZ: number;
+      if (state === 'WIELDING') {
+        const angle = num(frame.angle, 0);
+        fx = Math.cos(angle);
+        fy = -Math.sin(angle);
+        rawZ = num(frame.dir3D?.z, 0);
+      } else {
+        const dx = swordPose.tx - swordPose.hx;
+        const dy = swordPose.ty - swordPose.hy;
+        const l2 = Math.hypot(dx, dy);
+        if (l2 > 1e-4) {
+          fx = dx / l2;
+          fy = dy / l2;
+        } else {
+          const f2 = Math.hypot(swordPose.x.x, swordPose.x.y);
+          fx = f2 > 1e-4 ? swordPose.x.x / f2 : 1;
+          fy = f2 > 1e-4 ? swordPose.x.y / f2 : 0;
+        }
+        rawZ = num(swordPose.x.z, 0);
+      }
+      const fz = clamp(rawZ, -0.25, 0.25);
+      this.redLionState.dirX = fx;
+      this.redLionState.dirY = fy;
+      this.redLionState.dirZ = fz;
+      const fwd = this.v2.set(fx, fy, fz).normalize();
+      this.updateLion(this.redLion, this.redLionState, swordPose.hx, swordPose.hy, fwd, lionScale, -0.22, dt);
+    } else if (state === 'READY_LOCK' && rh && rh.palmCenter) {
+      const hilt = this.worldPt(frame.hiltPos, num(rh.palmCenter.x, 0), this.height - num(rh.palmCenter.y, 0));
+      const angle = num(frame.angle, 0);
+      const fx = Math.cos(angle);
+      const fy = -Math.sin(angle);
+      const fz = clamp(num(frame.dir3D?.z, 0), -0.25, 0.25);
+      this.redLionState.dirX = fx;
+      this.redLionState.dirY = fy;
+      this.redLionState.dirZ = fz;
+      const fwd = this.v2.set(fx, fy, fz).normalize();
+      this.updateLion(this.redLion, this.redLionState, hilt.x, hilt.y, fwd, lionScale, jawOpen, dt);
+    } else if (rh && rh.palmCenter) {
+      const px = num(rh.palmCenter.x, 0);
+      const py = this.height - num(rh.palmCenter.y, 0);
+      const fwd = this.smoothHandForward(rh, this.redLionState, ref, dt, this.v2);
+      this.updateLion(this.redLion, this.redLionState, px, py, fwd, lionScale, jawOpen, dt);
+    } else {
+      this.redLion.root.visible = false;
+      this.redLionState.init = false;
+    }
+
+    if (lh && lh.palmCenter) {
+      const px = num(lh.palmCenter.x, 0);
+      const py = this.height - num(lh.palmCenter.y, 0);
+      const fwd = this.smoothHandForward(lh, this.greenLionState, ref, dt, this.v2);
+      this.updateLion(this.greenLion, this.greenLionState, px, py, fwd, lionScale, jawOpen, dt);
+    } else {
+      this.greenLion.root.visible = false;
+      this.greenLionState.init = false;
+    }
+
+    // eyes brighten while charging
+    const eb = 1 + charge * 0.8 + this.readyPulse * 0.8;
+    for (const lion of [this.redLion, this.greenLion]) {
+      lion.eyeMat.color.copy(lion.eyeBase).multiplyScalar(eb);
+    }
+  }
+
+  // ------------------------------------------------------------------ geometry builders
+
+  /** Sword blade geometry: unit length along X, unit width along Y, unit thickness along Z. */
+  private buildBladeGeo(st: Array<[number, number]>): THREE.BufferGeometry {
+    const verts: number[] = [];
+    for (const [x, hw] of st) {
+      verts.push(x, 0, 0.5, x, hw, 0, x, 0, -0.5, x, -hw, 0);
+    }
+    const idx: number[] = [];
+    for (let s = 0; s < st.length - 1; s++) {
+      const a = s * 4;
+      const b = a + 4;
+      for (let j = 0; j < 4; j++) {
+        const j2 = (j + 1) % 4;
+        idx.push(a + j, a + j2, b + j2, a + j, b + j2, b + j);
+      }
+    }
+    // cap the base
+    idx.push(0, 2, 1, 0, 3, 2);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  private buildVoltronHilt(): THREE.Group {
+    const group = new THREE.Group();
+    const steel = new THREE.MeshStandardMaterial({ color: 0x475569, emissive: 0x162032, emissiveIntensity: 0.9, metalness: 0.9, roughness: 0.2 });
+    const orange = new THREE.MeshStandardMaterial({ color: 0xff8822, emissive: 0xff4400, emissiveIntensity: 0.5, metalness: 0.7, roughness: 0.25 });
+    this.voltronGemMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.5, 2.4, 3.0) });
+
+    const grip = new THREE.Mesh(new THREE.CylinderGeometry(7, 8, 84, 12), steel);
+    grip.rotation.z = Math.PI / 2;
+    grip.position.x = -6;
+    group.add(grip);
+    const pommel = new THREE.Mesh(new THREE.OctahedronGeometry(12, 0), orange);
+    pommel.position.x = -52;
+    group.add(pommel);
+    this.voltronGuard = new THREE.Mesh(new THREE.BoxGeometry(20, 112, 18), steel);
+    this.voltronGuard.position.x = 36;
+    group.add(this.voltronGuard);
+    this.voltronTrim = new THREE.Mesh(new THREE.BoxGeometry(24, 92, 20), orange);
+    this.voltronTrim.position.x = 37;
+    group.add(this.voltronTrim);
+    this.voltronWings = [];
+    this.voltronParallelFins = [];
+    const wingGeo = new THREE.ConeGeometry(10, 34, 4);
+    const finGeo = new THREE.ConeGeometry(11, 56, 4);
+    for (const s of [1, -1]) {
+      const wing = new THREE.Mesh(wingGeo, steel);
+      wing.position.set(34, s * 66, 0);
+      wing.rotation.z = s > 0 ? -0.3 : Math.PI + 0.3;
+      group.add(wing);
+      this.voltronWings.push(wing);
+
+      const fin = new THREE.Mesh(finGeo, orange);
+      fin.position.set(49, s * 86, 0);
+      fin.rotation.z = s > 0 ? -0.78 : Math.PI + 0.78;
+      fin.scale.set(0.95, 1, 0.45);
+      fin.visible = false;
+      group.add(fin);
+      this.voltronParallelFins.push(fin);
+    }
+    const gem = new THREE.Mesh(new THREE.OctahedronGeometry(11, 1), this.voltronGemMat);
+    gem.position.set(40, 0, 13);
+    group.add(gem);
+    return group;
+  }
+
+  private applyVoltronHiltStyle(k: number): void {
+    this.voltronGuard.scale.set(1 + 0.25 * k, 1 + 0.3 * k, 1 + 0.1 * k);
+    this.voltronTrim.scale.set(1 + 0.25 * k, 1 + 0.28 * k, 1 + 0.1 * k);
+    for (let i = 0; i < this.voltronWings.length; i++) {
+      const s = i === 0 ? 1 : -1;
+      const w = this.voltronWings[i];
+      w.position.set(34 + 9 * k, s * (66 + 16 * k), 0);
+      w.scale.set(1 + 0.35 * k, 1 + 0.55 * k, 1 + 0.12 * k);
+      w.rotation.z = s > 0 ? -0.3 - 0.38 * k : Math.PI + 0.3 + 0.38 * k;
+    }
+    const showFins = k > 0.02;
+    for (let i = 0; i < this.voltronParallelFins.length; i++) {
+      const s = i === 0 ? 1 : -1;
+      const fin = this.voltronParallelFins[i];
+      fin.visible = showFins;
+      if (showFins) {
+        fin.scale.set(0.95 * k, 1.05 * k, 0.45);
+        fin.position.set(44 + 6 * k, s * (76 + 12 * k), 0);
+      }
+    }
+  }
+
+  private buildHesmanHilt(): THREE.Group {
+    const group = new THREE.Group();
+    const gold = new THREE.MeshStandardMaterial({ color: 0xffdf45, emissive: 0xd48a00, emissiveIntensity: 0.95, metalness: 0.88, roughness: 0.18 });
+    const red = new THREE.MeshStandardMaterial({ color: 0xef1c24, emissive: 0xb8000c, emissiveIntensity: 0.95, metalness: 0.65, roughness: 0.24 });
+    this.hesmanGemMat = new THREE.MeshBasicMaterial({ color: this.hesmanGemBase.clone() });
+
+    const grip = new THREE.Mesh(new THREE.CylinderGeometry(6.2, 7.2, 86, 12), red);
+    grip.rotation.z = Math.PI / 2;
+    grip.position.x = -6;
+    group.add(grip);
+    const pommel = new THREE.Mesh(new THREE.ConeGeometry(12, 26, 6), gold);
+    pommel.rotation.z = Math.PI / 2;
+    pommel.position.x = -57;
+    group.add(pommel);
+    const collar = new THREE.Mesh(new THREE.BoxGeometry(22, 34, 19), red);
+    collar.position.x = 36;
+    group.add(collar);
+    const collarTrim = new THREE.Mesh(new THREE.BoxGeometry(25, 24, 21), gold);
+    collarTrim.position.x = 37;
+    group.add(collarTrim);
+
+    const wingTipGeo = new THREE.ConeGeometry(8.5, 56, 4);
+    const wingSubGeo = new THREE.ConeGeometry(5.5, 34, 4);
+    for (const s of [1, -1]) {
+      const spar = new THREE.Mesh(new THREE.BoxGeometry(10, 62, 10), gold);
+      spar.position.set(38, s * 40, 0);
+      spar.rotation.z = s * -0.28;
+      group.add(spar);
+
+      const featherRed = new THREE.Mesh(new THREE.BoxGeometry(7, 48, 12), red);
+      featherRed.position.set(34, s * 36, 0);
+      featherRed.rotation.z = s * -0.28;
+      group.add(featherRed);
+
+      const tip = new THREE.Mesh(wingTipGeo, gold);
+      tip.position.set(46, s * 78, 0);
+      tip.rotation.z = s > 0 ? -0.58 : Math.PI + 0.58;
+      tip.scale.set(0.95, 1, 0.5);
+      group.add(tip);
+
+      const sub = new THREE.Mesh(wingSubGeo, red);
+      sub.position.set(32, s * 56, 0);
+      sub.rotation.z = s > 0 ? -0.82 : Math.PI + 0.82;
+      sub.scale.set(0.9, 1, 0.45);
+      group.add(sub);
+    }
+
+    const gemBezel = new THREE.Mesh(new THREE.BoxGeometry(20, 26, 6), gold);
+    gemBezel.position.set(39, 0, 10);
+    group.add(gemBezel);
+    const gem = new THREE.Mesh(new THREE.OctahedronGeometry(17.5, 1), this.hesmanGemMat);
+    gem.scale.set(1.0, 1.25, 0.82);
+    gem.position.set(39, 0, 14);
+    group.add(gem);
+    return group;
   }
 }

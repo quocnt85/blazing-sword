@@ -2,7 +2,7 @@
 <html lang="vi">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>VOLTRON & HESMAN — Blazing Sword</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -13,39 +13,159 @@
   </head>
   <body data-theme="voltron">
     <div id="app">
-      <!-- Mirrored Webcam Feed -->
+      <!-- Webcam: phải luôn phát (opacity 0), WebGL lấy mẫu làm texture -->
       <video id="webcam" autoplay playsinline muted></video>
 
-      <!-- Subtle Cinematic Dimming -->
-      <div id="dim-overlay"></div>
-
-      <!-- Fullscreen 3D WebGL VFX Canvas -->
+      <!-- Lớp WebGL duy nhất, đục: video + VFX -->
       <canvas id="vfx-canvas"></canvas>
 
-      <!-- Minimal Floating Menu Toggle (Top-Right) -->
+      <!-- Huấn luyện viên: một chỉ dẫn mỗi lần, nằm 1/3 trên màn hình -->
+      <div id="coach" class="coach" data-prog="none" aria-live="polite">
+        <div class="coach-card">
+          <div class="coach-icon">
+            <svg class="coach-ring" viewBox="0 0 100 100" aria-hidden="true">
+              <circle class="ring-bg" cx="50" cy="50" r="44" />
+              <circle id="coach-ring-fg" class="ring-fg" cx="50" cy="50" r="44" />
+            </svg>
+            <div id="coach-pic" class="coach-pic"></div>
+          </div>
+          <div class="coach-body">
+            <div class="coach-meta">
+              <span id="coach-step" class="coach-step">BƯỚC 1/5</span>
+              <span id="coach-pips" class="coach-pips"><i></i><i></i><i></i><i></i><i></i></span>
+            </div>
+            <div id="coach-title" class="coach-title">CHỤM HAI TAY LẠI</div>
+            <div id="coach-sub" class="coach-sub"></div>
+            <div class="coach-bar"><i id="coach-bar-fill"></i></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Câu hô lớn kiểu tiêu đề -->
+      <div id="callout" class="callout" data-kind="ready" aria-hidden="true">
+        <span id="callout-text"></span>
+      </div>
+
+      <!-- Chỉ báo đang ghi hình -->
+      <div id="rec-indicator" class="rec" hidden>
+        <i></i><span id="rec-time">00:00</span>
+      </div>
+
+      <!-- HUD chế độ Đấu Robeast -->
+      <div id="robeast-hud" class="robeast-hud" hidden aria-live="polite">
+        <div class="robeast-stat">
+          <span class="robeast-label">COMBO</span>
+          <strong id="robeast-combo" class="robeast-combo">x0</strong>
+        </div>
+        <div class="robeast-stat">
+          <span class="robeast-label">ĐIỂM</span>
+          <strong id="robeast-score" class="robeast-score">0</strong>
+        </div>
+      </div>
+
+      <!-- Nút kích hoạt nhanh Chiêu Cuối (chỉ hiện khi WIELDING) -->
+      <button id="btn-ultimate" class="ultimate-btn" type="button" hidden aria-label="Chiêu cuối">
+        <span class="ultimate-btn-fill" aria-hidden="true"></span>
+        <span class="ultimate-btn-content">
+          <span class="ultimate-btn-text">⚡ CHIÊU CUỐI</span>
+          <span id="ultimate-btn-pct" class="ultimate-btn-pct" hidden></span>
+        </span>
+        <span
+          class="ultimate-btn-bar"
+          role="progressbar"
+          aria-label="Tiến độ nạp chiêu cuối"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow="0"
+        >
+          <i class="ultimate-btn-bar-fill"></i>
+        </span>
+      </button>
+
+      <!-- Menu -->
       <div class="floating-menu">
-        <button id="btn-menu-toggle" class="icon-btn" title="Cài đặt">⚙</button>
+        <div class="floating-actions">
+          <button id="btn-photo" class="photo-btn" type="button" title="Chụp ảnh" aria-label="Chụp ảnh">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+              <circle cx="12" cy="13" r="4" />
+            </svg>
+            <span class="photo-btn-label">Chụp ảnh</span>
+          </button>
+          <button id="btn-menu-toggle" class="icon-btn" type="button" title="Cài đặt" aria-label="Cài đặt">⚙</button>
+        </div>
         <div id="menu-drawer" class="menu-drawer hidden">
           <div class="drawer-row">
             <button id="btn-voltron" class="ver-btn active">VOLTRON</button>
             <button id="btn-hesman" class="ver-btn">HESMAN</button>
           </div>
-          <button id="btn-lions" class="ctrl-btn active">LIONS: ON</button>
-          <button id="btn-dim" class="ctrl-btn active">CINEMATIC: ON</button>
-          <button id="btn-audio" class="ctrl-btn active">SFX: ON</button>
-          <button id="btn-reset" class="ctrl-btn">RESET SWORD</button>
+          <button id="btn-hand" class="ctrl-btn active">TAY CẦM GƯƠM: PHẢI</button>
+          <div class="drawer-control">
+            <div class="drawer-control-head">
+              <label for="slider-length">Độ dài kiếm</label>
+              <span id="val-length" class="drawer-control-val">100%</span>
+            </div>
+            <input id="slider-length" class="hud-range" type="range" min="50" max="140" step="1" value="100" />
+          </div>
+          <div class="drawer-control">
+            <div class="drawer-control-head">
+              <label for="slider-volume">Âm lượng SFX</label>
+              <span id="val-volume" class="drawer-control-val">100%</span>
+            </div>
+            <input id="slider-volume" class="hud-range" type="range" min="0" max="100" step="1" value="100" />
+          </div>
+          <div class="drawer-control">
+            <div class="drawer-control-head">
+              <span>Hẹn giờ chụp</span>
+            </div>
+            <div class="drawer-row drawer-row-3" role="group" aria-label="Hẹn giờ chụp ảnh">
+              <button type="button" class="timer-btn" data-photo-timer="3" aria-pressed="false">3s</button>
+              <button type="button" class="timer-btn" data-photo-timer="5" aria-pressed="false">5s</button>
+              <button type="button" class="timer-btn active" data-photo-timer="10" aria-pressed="true">10s</button>
+            </div>
+          </div>
+          <button id="btn-lions" class="ctrl-btn active">SƯ TỬ: BẬT</button>
+          <button id="btn-dim" class="ctrl-btn active">ĐIỆN ẢNH: BẬT</button>
+          <button id="btn-audio" class="ctrl-btn active">ÂM THANH: BẬT</button>
+          <button id="btn-robeast" class="ctrl-btn">Đấu Robeast: Tắt</button>
+          <button id="btn-fullscreen" class="ctrl-btn">TOÀN MÀN HÌNH</button>
+          <button id="btn-record" class="ctrl-btn">GHI HÌNH</button>
+          <button id="btn-reset" class="ctrl-btn">THU GƯƠM</button>
         </div>
       </div>
 
-      <!-- Ultra-Minimal Bottom Status Pill -->
-      <div class="status-pill">
-        <span id="state-label">Khum 2 tay chạm nhau → Kéo dài ra</span>
+      <!-- Chế độ chụp ảnh: đếm ngược, flash, xem trước -->
+      <div id="photo-countdown" class="photo-countdown" hidden aria-live="assertive">
+        <div class="photo-countdown-stage">
+          <div class="photo-countdown-hint">GIỮ TƯ THẾ TẠO DÁNG</div>
+          <div id="photo-countdown-num" class="photo-countdown-num" data-final="0">10</div>
+        </div>
+        <button id="btn-photo-cancel" class="photo-cancel-btn" type="button">Huỷ</button>
       </div>
 
-      <!-- Start / Permission Overlay -->
+      <div id="photo-flash" class="photo-flash" hidden aria-hidden="true"></div>
+
+      <div id="photo-modal" class="photo-modal" hidden role="dialog" aria-modal="true" aria-labelledby="photo-modal-title">
+        <div class="photo-modal-card">
+          <div class="photo-modal-head">
+            <span id="photo-modal-badge" class="photo-modal-badge">VOLTRON // BLAZING SWORD</span>
+            <h3 id="photo-modal-title" class="photo-modal-title">ẢNH ĐÃ CHỤP</h3>
+          </div>
+          <div class="photo-preview-frame">
+            <img id="photo-preview-img" alt="Ảnh chụp gươm ánh sáng" />
+          </div>
+          <div class="photo-modal-actions">
+            <button id="btn-photo-download" class="photo-action-btn primary" type="button">Tải ảnh PNG</button>
+            <button id="btn-photo-retake" class="photo-action-btn" type="button">Chụp lại</button>
+            <button id="btn-photo-close" class="photo-action-btn" type="button">Đóng</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Màn hình bắt đầu -->
       <div id="start-overlay" class="start-overlay">
         <div class="start-card">
-          <div class="start-tag">PILOT COCKPIT</div>
+          <div class="start-tag">BUỒNG LÁI // PILOT COCKPIT</div>
           <h2>VOLTRON &amp; HESMAN</h2>
           <div class="start-version-picker">
             <button class="pick-card active" data-pick="voltron">
@@ -57,8 +177,37 @@
               <span class="pick-sub">Gươm Ánh Sáng</span>
             </button>
           </div>
+
+          <ol class="how">
+            <li>
+              <span class="how-icon" data-icon="hold"></span>
+              <div><b>1. Chụm &amp; giữ</b><span>Áp hai tay sát nhau, giữ cho vòng năng lượng đầy.</span></div>
+            </li>
+            <li>
+              <span class="how-icon" data-icon="pull"></span>
+              <div><b>2. Kéo ra &amp; nắm tay</b><span>Kéo hai tay ra xa để dài gươm, rồi nắm tay cầm gươm.</span></div>
+            </li>
+            <li>
+              <span class="how-icon" data-icon="slash"></span>
+              <div><b>3. Vung chém</b><span>Vung tay để chém. Mở bàn tay và giữ yên để thu gươm.</span></div>
+            </li>
+          </ol>
+          <p class="start-tip">Đứng cách màn hình 1–2 m, đủ sáng, để cả hai tay lọt vào khung hình.</p>
+
+          <ul id="boot-steps" class="boot-steps" hidden>
+            <li data-step="audio"><i></i>Âm thanh</li>
+            <li data-step="camera"><i></i>Camera</li>
+            <li data-step="engine"><i></i>Bộ nhận diện</li>
+            <li data-step="model"><i></i>Mô hình bàn tay</li>
+          </ul>
+
           <button id="btn-start" class="btn-launch">BẮT ĐẦU</button>
-          <div id="start-status" class="start-status"></div>
+          <div id="start-status" class="start-status" role="status"></div>
+          <div id="start-error" class="start-error" hidden role="alert">
+            <b id="start-error-title"></b>
+            <span id="start-error-text"></span>
+            <button id="btn-retry" class="btn-retry">THỬ LẠI</button>
+          </div>
         </div>
       </div>
     </div>
