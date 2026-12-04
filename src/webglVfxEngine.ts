@@ -798,12 +798,19 @@ export class WebGLVfxEngine {
       const rotMat = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis);
       this.swordGroup.quaternion.setFromRotationMatrix(rotMat);
 
-      const bladeLen = Math.max(140, frame.length - 36);
-      const bladeWidth = 44 + swingBoost * 10;
+      // Balance sword emergence point: emerge right from the Lion's jaws when LIONS: ON
+      const guardOffset = this.lionsEnabled ? 72 : 36;
+      this.blade3DMesh.position.x = guardOffset;
+      this.bladeMesh.position.x = guardOffset;
+      this.voltronHilt.position.x = this.lionsEnabled ? 36 : 0;
+      this.hesmanHilt.position.x = this.lionsEnabled ? 36 : 0;
+
+      const bladeLen = Math.max(160, frame.length - guardOffset);
+      const bladeWidth = 48 + swingBoost * 10;
       this.blade3DMesh.scale.set(bladeLen, bladeWidth, bladeWidth);
       this.blade3DMat.emissive.copy(midCol);
 
-      const auraThickness = 72 + swingBoost * 18;
+      const auraThickness = 78 + swingBoost * 18;
       this.bladeMesh.scale.set(bladeLen, auraThickness, 1);
       this.bladeMat.uniforms.uIntensity.value = 0.95 + swingBoost * 0.35;
       this.bladeMat.uniforms.uTurbulence.value = 0.28 + swingBoost * 0.2;
@@ -873,20 +880,21 @@ export class WebGLVfxEngine {
     const roaring = frame.state === 'CHARGING' || frame.state === 'DRAWING' || frame.state === 'READY_LOCK';
     const jawAngle = roaring ? -0.48 : frame.state === 'WIELDING' ? -0.18 : -0.06;
 
-    // Right Hand -> Red Lion (Voltron Right Arm)
+    // Right Hand -> Red Lion (Voltron Right Arm — oversized gauntlet enveloping the entire fist!)
     if (frame.state === 'WIELDING' && this.swordGroup.visible) {
-      // Lock Red Lion directly onto the 3D sword hilt so it NEVER drifts or misaligns!
+      // Lock Red Lion directly onto the 3D sword hilt, scaled ~2.1x so it wraps the whole fist!
+      const s = frame.handScale || 1;
       this.redLion.root.visible = true;
       this.redLion.root.position.copy(this.swordGroup.position);
       this.redLion.root.quaternion.copy(this.swordGroup.quaternion);
-      this.redLion.root.scale.setScalar((frame.handScale || 1) * 0.95);
-      this.redLion.jaw.rotation.z = -0.22;
+      this.redLion.root.scale.setScalar(s * 2.05);
+      this.redLion.jaw.rotation.z = -0.28;
     } else if (frame.rightHand) {
       const rh = frame.rightHand;
       const rx = rh.palmCenter.x;
       const ry = wy(rh.palmCenter.y);
       const fistSize = Math.hypot(rh.indexMcp.x - rh.pinkyMcp.x, rh.indexMcp.y - rh.pinkyMcp.y);
-      const lionScale = Math.max(0.55, Math.min(2.4, fistSize / 68));
+      const lionScale = Math.max(1.1, Math.min(4.2, (fistSize / 68) * 2.15));
 
       this.redLion.root.visible = true;
       this.redLion.root.position.set(rx, ry, 0);
@@ -904,16 +912,16 @@ export class WebGLVfxEngine {
       this.redLion.root.visible = false;
     }
 
-    // Left Hand -> Green Lion (Voltron Left Arm)
+    // Left Hand -> Green Lion (Voltron Left Arm — oversized gauntlet enveloping the entire fist!)
     if (frame.leftHand) {
       const lh = frame.leftHand;
       const lx = lh.palmCenter.x;
       const ly = wy(lh.palmCenter.y);
       const fistSize = Math.hypot(lh.indexMcp.x - lh.pinkyMcp.x, lh.indexMcp.y - lh.pinkyMcp.y);
-      const lionScale = Math.max(0.55, Math.min(2.4, fistSize / 68));
+      const lionScale = Math.max(1.1, Math.min(4.2, (fistSize / 68) * 2.15));
 
       this.greenLion.root.visible = true;
-      this.greenLion.root.position.set(lx, ly, 25);
+      this.greenLion.root.position.set(lx, ly, 0);
       this.greenLion.root.scale.setScalar(lionScale);
 
       let angle = 0;
