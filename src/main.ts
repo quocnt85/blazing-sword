@@ -9,9 +9,8 @@ const video = document.getElementById('webcam') as HTMLVideoElement;
 const canvas = document.getElementById('vfx-canvas') as HTMLCanvasElement;
 const dimOverlay = document.getElementById('dim-overlay') as HTMLDivElement;
 
-const hudVersionBadge = document.getElementById('hud-version-badge') as HTMLDivElement;
-const hudTitle = document.getElementById('hud-title') as HTMLHeadingElement;
-const hudSubtitle = document.getElementById('hud-subtitle') as HTMLParagraphElement;
+const btnMenuToggle = document.getElementById('btn-menu-toggle') as HTMLButtonElement;
+const menuDrawer = document.getElementById('menu-drawer') as HTMLDivElement;
 
 const btnVoltron = document.getElementById('btn-voltron') as HTMLButtonElement;
 const btnHesman = document.getElementById('btn-hesman') as HTMLButtonElement;
@@ -21,9 +20,6 @@ const btnAudio = document.getElementById('btn-audio') as HTMLButtonElement;
 const btnReset = document.getElementById('btn-reset') as HTMLButtonElement;
 
 const stateLabel = document.getElementById('state-label') as HTMLSpanElement;
-const energyPct = document.getElementById('energy-pct') as HTMLSpanElement;
-const energyFill = document.getElementById('energy-fill') as HTMLDivElement;
-const stepEls = Array.from(document.querySelectorAll('.step')) as HTMLSpanElement[];
 
 const startOverlay = document.getElementById('start-overlay') as HTMLDivElement;
 const btnStart = document.getElementById('btn-start') as HTMLButtonElement;
@@ -43,12 +39,7 @@ let lastTime = 0;
 
 function applyVersion(version: AppVersion): void {
   currentVersion = version;
-  const theme = THEMES[version];
   document.body.dataset.theme = version;
-
-  hudVersionBadge.textContent = theme.title;
-  hudTitle.textContent = theme.swordName;
-  hudSubtitle.textContent = theme.subtitle;
 
   btnVoltron.classList.toggle('active', version === 'voltron');
   btnHesman.classList.toggle('active', version === 'hesman');
@@ -63,39 +54,19 @@ function resizeCanvas(): void {
 
 function updateHud(frame: GestureFrame): void {
   const theme = THEMES[currentVersion];
-  let pct = 0;
-  let label = `CHỜ PHI CÔNG — ${theme.pilotCallout}`;
+  let label = `Khum 2 tay chạm nhau → Kéo dài ra`;
 
   if (frame.state === 'CHARGING') {
-    pct = Math.round(frame.chargeProgress * 35);
-    label = 'ĐANG TỤ NĂNG LƯỢNG PLASMA... KÉO 2 TAY RA!';
+    label = 'ĐANG TỤ NĂNG LƯỢNG — KÉO 2 TAY RA!';
   } else if (frame.state === 'DRAWING') {
-    pct = Math.round(35 + frame.drawProgress * 65);
-    label = 'ĐANG KÉO DÀI KHỐI PLASMA...';
+    label = `KÉO DÀI PLASMA (${Math.round(frame.drawProgress * 100)}%)`;
   } else if (frame.state === 'READY_LOCK') {
-    pct = 100;
-    label = theme.readyCallout;
+    label = 'ĐỦ ĐỘ DÀI! BỎ TAY TRÁI & VUNG TAY PHẢI!';
   } else if (frame.state === 'WIELDING') {
-    pct = 100;
-    label = `${theme.swordName} ONLINE — VUNG TAY PHẢI ĐỂ CHÉM!`;
+    label = `${theme.swordName} — VUNG TAY PHẢI ĐỂ CHÉM!`;
   }
 
   stateLabel.textContent = label;
-  energyPct.textContent = `${pct}%`;
-  energyFill.style.width = `${pct}%`;
-
-  const activeStep =
-    frame.state === 'IDLE' || frame.state === 'CHARGING'
-      ? 'IDLE'
-      : frame.state === 'DRAWING'
-      ? 'DRAWING'
-      : frame.state === 'READY_LOCK'
-      ? 'READY_LOCK'
-      : 'WIELDING';
-
-  stepEls.forEach((el) => {
-    el.classList.toggle('active', el.dataset.step === activeStep);
-  });
 }
 
 function loop(now: number): void {
@@ -169,6 +140,10 @@ async function launchCockpit(): Promise<void> {
 
 // Event Listeners
 window.addEventListener('resize', resizeCanvas);
+
+btnMenuToggle.addEventListener('click', () => {
+  menuDrawer.classList.toggle('hidden');
+});
 
 btnVoltron.addEventListener('click', () => applyVersion('voltron'));
 btnHesman.addEventListener('click', () => applyVersion('hesman'));

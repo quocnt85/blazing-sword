@@ -471,38 +471,49 @@ export class WebGLVfxEngine {
     return { root, jaw };
   }
 
-  /** Builds a true 3D Diamond-Cross-Section Greatsword Blade (length 1 along +X, width ~1 along Y, thickness along Z) */
+  /** Builds a true 3D Voltron/Hesman Greatsword Blade with ricasso energy notches & diamond bevels */
   private build3DDiamondBladeGeo(): THREE.BufferGeometry {
-    // 4-sided beveled diamond profile:
-    // Base (x=0): top edge (0, +0.5, 0), bottom edge (0, -0.5, 0), front ridge (0, 0, +0.26), back ridge (0, 0, -0.26)
-    // Shoulder (x=0.82): slightly tapered (0.82, +-0.42, 0), ridge (0.82, 0, +-0.22)
-    // Sharp tip (x=1.0): (1.0, 0, 0)
+    // 4-ring sculpted greatsword silhouette:
+    // Ring 0 (x=0.00): narrow ricasso base inside guard
+    // Ring 1 (x=0.14): flared heroic greatsword shoulder (distinct Voltron/Hesman notch!)
+    // Ring 2 (x=0.80): sleek tapered upper blade
+    // Tip   (x=1.00): long razor spear-point
     const vertices = new Float32Array([
-      // 0..3: Base ring
-      0.0,  0.50,  0.0,
-      0.0,  0.0,   0.26,
-      0.0, -0.50,  0.0,
-      0.0,  0.0,  -0.26,
-      // 4..7: Shoulder ring (82%)
-      0.82,  0.42,  0.0,
-      0.82,  0.0,   0.20,
-      0.82, -0.42,  0.0,
-      0.82,  0.0,  -0.20,
-      // 8: Razor tip
-      1.0,  0.0,  0.0,
+      // 0..3: Ricasso base (x=0)
+      0.00,  0.32,  0.00,
+      0.00,  0.00,  0.22,
+      0.00, -0.32,  0.00,
+      0.00,  0.00, -0.22,
+      // 4..7: Flared greatsword shoulder (x=0.14)
+      0.14,  0.54,  0.00,
+      0.14,  0.00,  0.28,
+      0.14, -0.54,  0.00,
+      0.14,  0.00, -0.28,
+      // 8..11: Upper blade (x=0.80)
+      0.80,  0.40,  0.00,
+      0.80,  0.00,  0.20,
+      0.80, -0.40,  0.00,
+      0.80,  0.00, -0.20,
+      // 12: Razor tip (x=1.0)
+      1.00,  0.00,  0.00,
     ]);
 
     const indices = [
-      // 4 beveled faces from base (0..3) to shoulder (4..7)
+      // Ring 0 -> Ring 1
       0, 1, 5,  0, 5, 4,
       1, 2, 6,  1, 6, 5,
       2, 3, 7,  2, 7, 6,
       3, 0, 4,  3, 4, 7,
-      // 4 pyramid faces from shoulder (4..7) to tip (8)
-      4, 5, 8,
-      5, 6, 8,
-      6, 7, 8,
-      7, 4, 8,
+      // Ring 1 -> Ring 2
+      4, 5, 9,  4, 9, 8,
+      5, 6, 10, 5, 10, 9,
+      6, 7, 11, 6, 11, 10,
+      7, 4, 8,  7, 8, 11,
+      // Ring 2 -> Tip 12
+      8, 9, 12,
+      9, 10, 12,
+      10, 11, 12,
+      11, 8, 12,
     ];
 
     const geo = new THREE.BufferGeometry();
@@ -880,9 +891,50 @@ export class WebGLVfxEngine {
     const roaring = frame.state === 'CHARGING' || frame.state === 'DRAWING' || frame.state === 'READY_LOCK';
     const jawAngle = roaring ? -0.48 : frame.state === 'WIELDING' ? -0.18 : -0.06;
 
-    // Right Hand -> Red Lion (Voltron Right Arm — oversized gauntlet enveloping the entire fist!)
+    // Helper to orient a 3D Lion Head directly from a hand's 3D landmarks (full 3D pitch/yaw/roll!)
+    const applyHand3DPose = (
+      lion: { root: THREE.Group; jaw: THREE.Group },
+      hand: NonNullable<GestureFrame['rightHand']>,
+      faceTarget: Vec2 | null
+    ) => {
+      const hx = hand.palmCenter.x;
+      const hy = wy(hand.palmCenter.y);
+      // Use palm length (wrist -> middleMcp) for rock-steady hand scale regardless of open/closed fingers
+      const palmLen = Math.hypot(hand.middleMcp.x - hand.wrist.x, hand.middleMcp.y - hand.wrist.y);
+      const lionScale = Math.max(0.85, Math.min(3.5, palmLen / 46));
+
+      lion.root.visible = true;
+      lion.root.position.set(hx, hy, 0);
+      lion.root.scale.setScalar(lionScale);
+
+      let xAxis: THREE.Vector3;
+      if (faceTarget) {
+        xAxis = new THREE.Vector3(faceTarget.x - hx, wy(faceTarget.y) - hy, 0.25).normalize();
+      } else {
+        xAxis = new THREE.Vector3(
+          hand.middleMcp3D.x - hand.wrist3D.x,
+          -(hand.middleMcp3D.y - hand.wrist3D.y),
+          (hand.middleMcp3D.z - hand.wrist3D.z) * 1.2
+        ).normalize();
+      }
+      const refSide = new THREE.Vector3(
+        hand.indexMcp3D.x - hand.pinkyMcp3D.x,
+        -(hand.indexMcp3D.y - hand.pinkyMcp3D.y),
+        (hand.indexMcp3D.z - hand.pinkyMcp3D.z) * 1.2
+      ).normalize();
+
+      let yAxis = new THREE.Vector3().crossVectors(refSide, xAxis);
+      if (yAxis.lengthSq() < 0.001) yAxis.set(0, 1, 0);
+      else yAxis.normalize();
+      const zAxis = new THREE.Vector3().crossVectors(xAxis, yAxis).normalize();
+
+      const m = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis);
+      lion.root.quaternion.setFromRotationMatrix(m);
+      lion.jaw.rotation.z = jawAngle;
+    };
+
+    // Right Hand -> Red Lion (Voltron Right Arm)
     if (frame.state === 'WIELDING' && this.swordGroup.visible) {
-      // Lock Red Lion directly onto the 3D sword hilt, scaled ~2.1x so it wraps the whole fist!
       const s = frame.handScale || 1;
       this.redLion.root.visible = true;
       this.redLion.root.position.copy(this.swordGroup.position);
@@ -890,48 +942,14 @@ export class WebGLVfxEngine {
       this.redLion.root.scale.setScalar(s * 2.05);
       this.redLion.jaw.rotation.z = -0.28;
     } else if (frame.rightHand) {
-      const rh = frame.rightHand;
-      const rx = rh.palmCenter.x;
-      const ry = wy(rh.palmCenter.y);
-      const fistSize = Math.hypot(rh.indexMcp.x - rh.pinkyMcp.x, rh.indexMcp.y - rh.pinkyMcp.y);
-      const lionScale = Math.max(1.1, Math.min(4.2, (fistSize / 68) * 2.15));
-
-      this.redLion.root.visible = true;
-      this.redLion.root.position.set(rx, ry, 0);
-      this.redLion.root.scale.setScalar(lionScale);
-
-      let angle = Math.PI;
-      if (roaring && frame.leftHand) {
-        angle = Math.atan2(wy(frame.leftHand.palmCenter.y) - ry, frame.leftHand.palmCenter.x - rx);
-      } else {
-        angle = Math.atan2(wy(rh.middleMcp.y) - wy(rh.wrist.y), rh.middleMcp.x - rh.wrist.x);
-      }
-      this.redLion.root.rotation.set(0, 0, angle);
-      this.redLion.jaw.rotation.z = jawAngle;
+      applyHand3DPose(this.redLion, frame.rightHand, roaring && frame.leftHand ? frame.leftHand.palmCenter : null);
     } else {
       this.redLion.root.visible = false;
     }
 
-    // Left Hand -> Green Lion (Voltron Left Arm — oversized gauntlet enveloping the entire fist!)
+    // Left Hand -> Green Lion (Voltron Left Arm)
     if (frame.leftHand) {
-      const lh = frame.leftHand;
-      const lx = lh.palmCenter.x;
-      const ly = wy(lh.palmCenter.y);
-      const fistSize = Math.hypot(lh.indexMcp.x - lh.pinkyMcp.x, lh.indexMcp.y - lh.pinkyMcp.y);
-      const lionScale = Math.max(1.1, Math.min(4.2, (fistSize / 68) * 2.15));
-
-      this.greenLion.root.visible = true;
-      this.greenLion.root.position.set(lx, ly, 0);
-      this.greenLion.root.scale.setScalar(lionScale);
-
-      let angle = 0;
-      if (roaring && frame.rightHand) {
-        angle = Math.atan2(wy(frame.rightHand.palmCenter.y) - ly, frame.rightHand.palmCenter.x - lx);
-      } else {
-        angle = Math.atan2(wy(lh.middleMcp.y) - wy(lh.wrist.y), lh.middleMcp.x - lh.wrist.x);
-      }
-      this.greenLion.root.rotation.set(0, 0, angle);
-      this.greenLion.jaw.rotation.z = jawAngle;
+      applyHand3DPose(this.greenLion, frame.leftHand, roaring && frame.rightHand ? frame.rightHand.palmCenter : null);
     } else {
       this.greenLion.root.visible = false;
     }

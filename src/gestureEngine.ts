@@ -190,13 +190,13 @@ export class GestureEngine {
     // Normalized thresholds based on screen size (works identically on mobile & desktop)
     const minDim = Math.min(width, height);
     const maxDim = Math.max(width, height);
-    const touchThreshold = minDim * 0.24;
-    const drawStartDist = minDim * 0.26;
-    const drawFullDist = minDim * 0.56;
-    // Greatsword length scales with longest screen edge so it looks epic on portrait phones
-    const targetSwordLength = maxDim * 0.58;
-    const lightSwingThreshold = minDim * 0.35; // normalized px/s
-    const heavySlashThreshold = minDim * 2.1;
+    const touchThreshold = minDim * 0.30;
+    const drawStartDist = minDim * 0.32;
+    const drawFullDist = minDim * 0.60;
+    // Epic Voltron / Hesman Greatsword length
+    const targetSwordLength = maxDim * 0.72;
+    const lightSwingThreshold = minDim * 0.32;
+    const heavySlashThreshold = minDim * 2.0;
 
     let center: Vec2 = { x: width * 0.5, y: height * 0.5 };
     if (leftHand && rightHand) {
@@ -245,7 +245,7 @@ export class GestureEngine {
         this.smoothTip = { ...center };
         this.smoothLength = 0;
 
-        if (handDist > drawStartDist && this.chargeProgress >= 0.3) {
+        if (handDist > drawStartDist && this.chargeProgress >= 0.15) {
           this.state = 'DRAWING';
           this.stateTime = 0;
           events.push('DRAW_START');
