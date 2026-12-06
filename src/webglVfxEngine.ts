@@ -2005,15 +2005,21 @@ export class WebGLVfxEngine {
    * anchored to screen up (0, 1, 0) via Gram-Schmidt with smooth camera-+Z fallback near vertical
    * so the lion head never flips 180° upside-down when twisting the wrist or gripping.
    */
-  private handAxes(forward: THREE.Vector3): void {
+  private lionUp = new THREE.Vector3();
+
+  private handAxes(forward: THREE.Vector3, upHint?: THREE.Vector3 | null): void {
     this.handX.copy(forward);
     if (this.handX.lengthSq() < 1e-6) this.handX.set(1, 0, 0);
     this.handX.normalize();
 
-    const ay = Math.abs(this.handX.y);
-    const tVert = clamp01((ay - 0.84) / 0.12);
-    const kVert = tVert * tVert * (3 - 2 * tVert);
-    this.v1.set(0, 1 - kVert, kVert).normalize();
+    if (upHint && upHint.lengthSq() > 1e-6) {
+      this.v1.copy(upHint).normalize();
+    } else {
+      const ay = Math.abs(this.handX.y);
+      const tVert = clamp01((ay - 0.84) / 0.12);
+      const kVert = tVert * tVert * (3 - 2 * tVert);
+      this.v1.set(0, 1 - kVert, kVert).normalize();
+    }
 
     this.handY.copy(this.v1).addScaledVector(this.handX, -this.handX.dot(this.v1));
     if (this.handY.lengthSq() < 1e-4) {
@@ -2025,7 +2031,33 @@ export class WebGLVfxEngine {
     this.handY.crossVectors(this.handZ, this.handX).normalize();
   }
 
-  /** Smooth 2.5D forward direction from wrist -> middleMcp (world Y-up), with Z clamped to [-0.2, 0.2]. */
+  /**
+   * Compute dorsal (back-of-hand) up vector in world Y-up space so the lion's mouth (-Y)
+   * faces the palm and the lion's crown (+Y) faces the back of the hand.
+   */
+  private handDorsalUp(
+    hand: HandPoint | null, fallbackSide: 'Right' | 'Left', forward: THREE.Vector3, out: THREE.Vector3
+  ): THREE.Vector3 | null {
+    if (!hand?.indexMcp3D || !hand?.pinkyMcp3D) return null;
+    const ax = num(hand.indexMcp3D.x, 0) - num(hand.pinkyMcp3D.x, 0);
+    const ay = -(num(hand.indexMcp3D.y, 0) - num(hand.pinkyMcp3D.y, 0));
+    const az = num(hand.indexMcp3D.z, 0) - num(hand.pinkyMcp3D.z, 0);
+    if (ax * ax + ay * ay + az * az < 1e-6) return null;
+
+    this.v3.set(ax, ay, az).normalize();
+    const isLeft = hand.handedness === 'Left' || (hand.handedness !== 'Right' && fallbackSide === 'Left');
+    // Right hand (mirrored): forward x (index - pinky) = palm normal -> back-of-hand is opposite.
+    // Left hand (mirrored): (index - pinky) x forward = palm normal -> back-of-hand is opposite.
+    if (isLeft) {
+      out.crossVectors(forward, this.v3);
+    } else {
+      out.crossVectors(this.v3, forward);
+    }
+    if (out.lengthSq() < 1e-6) return null;
+    return out.normalize();
+  }
+
+  /** Smooth 3D forward direction from wrist -> middleMcp (world Y-up). */
   private smoothHandForward(
     hand: HandPoint, ls: LionTrackState, ref: number, dt: number, out: THREE.Vector3
   ): THREE.Vector3 {
@@ -2064,7 +2096,7 @@ export class WebGLVfxEngine {
     const rawZ = w3 && m3
       ? ((num(m3.z, 0) - num(w3.z, 0)) * this.width) / Math.max(16, ref)
       : 0;
-    const clampedZ = clamp(rawZ, -0.2, 0.2);
+    const clampedZ = clamp(rawZ, -0.55, 0.55);
     ls.dirZ = !ls.init ? clampedZ : ls.dirZ + (clampedZ - ls.dirZ) * expo(dt, 14);
 
     return out.set(ls.dirX, ls.dirY, ls.dirZ).normalize();
@@ -2072,14 +2104,21 @@ export class WebGLVfxEngine {
 
   private updateLion(
     lion: LionRig, ls: LionTrackState, px: number, py: number,
-    forward: THREE.Vector3, scale: number, jawTarget: number, dt: number
+    forward: THREE.Vector3, upHint: THREE.Vector3 | null, scale: number, jawTarget: number, dt: number
   ): void {
-    this.handAxes(forward);
+    this.handAxes(forward, upHint);
     this.mA.makeBasis(this.handX, this.handY, this.handZ);
     this.qa.setFromRotationMatrix(this.mA);
 
+    // Anchor the lion's mouth (local ~x=42, y=-8) directly on the palm / hilt point.
+    const mouthX = 42 * scale;
+    const mouthY = -8 * scale;
+    const rx = px - this.handX.x * mouthX - this.handY.x * mouthY;
+    const ry = py - this.handX.y * mouthX - this.handY.y * mouthY;
+    const rz = -this.handX.z * mouthX - this.handY.z * mouthY;
+
     lion.root.visible = true;
-    lion.root.position.set(px, py, 0);
+    lion.root.position.set(rx, ry, rz);
     lion.root.scale.setScalar(scale);
 
     if (!ls.init) {
@@ -2142,28 +2181,31 @@ export class WebGLVfxEngine {
         }
         rawZ = num(swordPose.x.z, 0);
       }
-      const fz = clamp(rawZ, -0.25, 0.25);
+      const fz = clamp(rawZ, -0.55, 0.55);
       this.redLionState.dirX = fx;
       this.redLionState.dirY = fy;
       this.redLionState.dirZ = fz;
       const fwd = this.v2.set(fx, fy, fz).normalize();
-      this.updateLion(this.redLion, this.redLionState, swordPose.hx, swordPose.hy, fwd, lionScale, -0.22, dt);
+      const up = this.handDorsalUp(rh, 'Right', fwd, this.lionUp);
+      this.updateLion(this.redLion, this.redLionState, swordPose.hx, swordPose.hy, fwd, up, lionScale, -0.22, dt);
     } else if (state === 'READY_LOCK' && rh && rh.palmCenter) {
       const hilt = this.worldPt(frame.hiltPos, num(rh.palmCenter.x, 0), this.height - num(rh.palmCenter.y, 0));
       const angle = num(frame.angle, 0);
       const fx = Math.cos(angle);
       const fy = -Math.sin(angle);
-      const fz = clamp(num(frame.dir3D?.z, 0), -0.25, 0.25);
+      const fz = clamp(num(frame.dir3D?.z, 0), -0.55, 0.55);
       this.redLionState.dirX = fx;
       this.redLionState.dirY = fy;
       this.redLionState.dirZ = fz;
       const fwd = this.v2.set(fx, fy, fz).normalize();
-      this.updateLion(this.redLion, this.redLionState, hilt.x, hilt.y, fwd, lionScale, jawOpen, dt);
+      const up = this.handDorsalUp(rh, 'Right', fwd, this.lionUp);
+      this.updateLion(this.redLion, this.redLionState, hilt.x, hilt.y, fwd, up, lionScale, jawOpen, dt);
     } else if (rh && rh.palmCenter) {
       const px = num(rh.palmCenter.x, 0);
       const py = this.height - num(rh.palmCenter.y, 0);
       const fwd = this.smoothHandForward(rh, this.redLionState, ref, dt, this.v2);
-      this.updateLion(this.redLion, this.redLionState, px, py, fwd, lionScale, jawOpen, dt);
+      const up = this.handDorsalUp(rh, 'Right', fwd, this.lionUp);
+      this.updateLion(this.redLion, this.redLionState, px, py, fwd, up, lionScale, jawOpen, dt);
     } else {
       this.redLion.root.visible = false;
       this.redLionState.init = false;
@@ -2173,7 +2215,8 @@ export class WebGLVfxEngine {
       const px = num(lh.palmCenter.x, 0);
       const py = this.height - num(lh.palmCenter.y, 0);
       const fwd = this.smoothHandForward(lh, this.greenLionState, ref, dt, this.v2);
-      this.updateLion(this.greenLion, this.greenLionState, px, py, fwd, lionScale, jawOpen, dt);
+      const up = this.handDorsalUp(lh, 'Left', fwd, this.lionUp);
+      this.updateLion(this.greenLion, this.greenLionState, px, py, fwd, up, lionScale, jawOpen, dt);
     } else {
       this.greenLion.root.visible = false;
       this.greenLionState.init = false;
