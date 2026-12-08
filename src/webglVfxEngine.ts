@@ -318,11 +318,10 @@ export class WebGLVfxEngine {
     this.energyLight = new THREE.PointLight(0xffaa44, 0, 800, 0);
     this.scene.add(this.energyLight);
 
-    // HDR multisampled VFX buffer with transparent background
-    const samples = Math.min(this.renderer.capabilities.maxSamples, 4);
+    // HDR VFX buffer with transparent background (avoid MSAA+HalfFloat WebGL2 blit flicker)
     const rt = new THREE.WebGLRenderTarget(this.width, this.height, {
       type: THREE.HalfFloatType,
-      samples,
+      samples: 0,
     });
     this.composer = new EffectComposer(this.renderer, rt);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
@@ -1117,7 +1116,8 @@ export class WebGLVfxEngine {
 
         const fs = ref * (locked ? 3.6 : 2.2 + dr * 1.1);
         this.showFlare(this.hiltFlareMesh, this.hiltFlareMat, hilt.x, hilt.y, 5, fs, 0.95, this.cOuter);
-        this.showFlare(this.tipFlareMesh, this.tipFlareMat, tip.x, tip.y, 5, fs, 0.95, this.cMid);
+    // Tip star flare disabled per user request
+    this.tipFlareMesh.visible = false;
         this.addBolt(hilt.x, hilt.y, 6, tip.x, tip.y, 6, ref * (locked ? 0.55 : 0.4), ref * 0.07, 0.85);
         this.sparks.emit('end', locked ? 70 : 45, sdt, () => {
           this.sparks.burst(hilt.x, hilt.y, 1, 420 * k, { width: 2.6 * k, life: 0.45, ambient: true, grav: ref * 4 });
@@ -1401,7 +1401,7 @@ export class WebGLVfxEngine {
     return out.set(p.hx + p.x.x * total * t, p.hy + p.x.y * total * t, p.x.z * total * t);
   }
 
-  /** Orthonormal sword basis: +X blade, +Z biased toward the camera so the broad face is visible. */
+  /** Orthonormal sword basis: +X full 3D blade direction (can point toward camera), +Z biased toward camera. */
   private fillPose(p: SwordPose, frame: GestureFrame, hilt: { x: number; y: number }, tip: { x: number; y: number }, ref: number): void {
     let dx = tip.x - hilt.x;
     let dy = tip.y - hilt.y;
@@ -1413,13 +1413,26 @@ export class WebGLVfxEngine {
       l = 1;
     }
     const d3 = frame.dir3D;
-    const m = d3 ? Math.min(1, Math.max(0.15, Math.hypot(num(d3.x, 1), num(d3.y, 0)))) : 1;
-    const zc = d3 ? num(d3.z, 0) * 0.6 : 0;
-    p.x.set((dx / l) * m, (dy / l) * m, zc).normalize();
+    if (d3) {
+      const m = Math.min(1, Math.max(0.05, Math.hypot(num(d3.x, 1), num(d3.y, 0))));
+      // Full 3D Z depth (boosted slightly so pointing/slashing toward camera reads clearly)
+      const zc = clamp(num(d3.z, 0) * 1.35, -0.96, 0.96);
+      p.x.set((dx / l) * m, (dy / l) * m, zc);
+    } else {
+      p.x.set(dx / l, dy / l, 0);
+    }
+    if (p.x.lengthSq() < 1e-6 || !Number.isFinite(p.x.x + p.x.y + p.x.z)) {
+      p.x.set(1, 0, 0);
+    } else {
+      p.x.normalize();
+    }
 
-    // preferred: broad face toward camera
+    // preferred: broad face toward camera (with safe fallback when blade points straight at camera)
     this.v1.set(0, 0, 1).addScaledVector(p.x, -p.x.z);
-    if (this.v1.lengthSq() < 1e-4) this.v1.set(0, 1, 0);
+    if (this.v1.lengthSq() < 1e-4) {
+      this.v1.set(0, 1, 0).addScaledVector(p.x, -p.x.y);
+      if (this.v1.lengthSq() < 1e-4) this.v1.set(1, 0, 0);
+    }
     this.v1.normalize();
     // wrist roll from up3D blended in
     const u3 = frame.up3D;
@@ -1429,14 +1442,21 @@ export class WebGLVfxEngine {
       if (this.v2.lengthSq() > 1e-4) {
         this.v2.normalize();
         if (this.v2.dot(this.v1) < 0) this.v2.negate();
-        this.v1.multiplyScalar(0.7).addScaledVector(this.v2, 0.3);
+        this.v1.multiplyScalar(0.65).addScaledVector(this.v2, 0.35);
       }
     }
-    this.v1.addScaledVector(p.x, -this.v1.dot(p.x)).normalize();
+    this.v1.addScaledVector(p.x, -this.v1.dot(p.x));
+    if (this.v1.lengthSq() < 1e-5) {
+      this.v1.set(0, 1, 0).addScaledVector(p.x, -p.x.y);
+    }
+    this.v1.normalize();
     p.z.copy(this.v1);
-    p.y.crossVectors(p.z, p.x).normalize();
+    p.y.crossVectors(p.z, p.x);
+    if (p.y.lengthSq() < 1e-5) p.y.set(0, 1, 0);
+    else p.y.normalize();
     this.mA.makeBasis(p.x, p.y, p.z);
     p.q.setFromRotationMatrix(this.mA);
+    if (!Number.isFinite(p.q.x + p.q.y + p.q.z + p.q.w)) p.q.identity();
     p.hx = hilt.x; p.hy = hilt.y; p.tx = tip.x; p.ty = tip.y;
     p.length = Math.max(num(frame.length, l), ref * 2);
     p.ref = ref;
@@ -1457,8 +1477,9 @@ export class WebGLVfxEngine {
     this.parallelK += ((isParallel ? 1 : 0) - this.parallelK) * expo(dt, 14);
     if (!isHesman) this.applyVoltronHiltStyle(this.parallelK);
 
-    const hiltOff = (this.lionsEnabled ? 40 : 0) * u;
-    const bladeStart = (this.lionsEnabled ? 76 : 36) * u;
+    // Lion bites across the hilt perpendicularly, so hilt sits directly at the hand/mouth
+    const hiltOff = 0;
+    const bladeStart = 36 * u;
     const f = Math.hypot(pose.x.x, pose.x.y);
     const total = pose.length / Math.max(0.4, f);
     const bladeLen = Math.max(total * 0.5, total - bladeStart);
@@ -1502,25 +1523,11 @@ export class WebGLVfxEngine {
     bu.uFlicker.value = flick;
     bu.uIntensity.value = (0.5 + this.heat * 0.35 + swingN * 0.2 + ultGlow * 0.55) * (isParallel ? 1.18 : 1);
 
-    // flares at guard and revealed tip
+    // Tip star flare disabled per user request; keep tip coordinates for sparks/light
     const reach = (bladeStart + bladeLen * rev) / total;
     const tipX = pose.hx + pose.x.x * total * reach;
     const tipY = pose.hy + pose.x.y * total * reach;
-    const tipSize =
-      ref *
-      (3.4 + swingN * 1.3 + this.heat * 1.6 + ultGlow * 1.5) *
-      (0.94 + Math.sin(this.time * 18) * 0.06) *
-      (0.4 + 0.6 * clamp01(rev * 3));
-    this.showFlare(
-      this.tipFlareMesh,
-      this.tipFlareMat,
-      tipX,
-      tipY,
-      30,
-      tipSize,
-      1 + swingN * 0.3 + this.heat * 0.6 + ultGlow * 0.65,
-      this.cMid
-    );
+    this.tipFlareMesh.visible = false;
     const gx = pose.hx + pose.x.x * bladeStart;
     const gy = pose.hy + pose.x.y * bladeStart;
     this.showFlare(
@@ -2038,8 +2045,12 @@ export class WebGLVfxEngine {
    * Compute dorsal (back-of-hand) up vector in world Y-up space so the lion's mouth (-Y)
    * faces the palm and the lion's crown (+Y) faces the back of the hand.
    */
-  private handDorsalUp(
-    hand: HandPoint | null, fallbackSide: 'Right' | 'Left', forward: THREE.Vector3, out: THREE.Vector3
+  /**
+   * Compute the outward palm normal (world Y-up) so when the user faces their palm toward the camera,
+   * the lion snout (+X) points straight toward the camera instead of staring at the ceiling.
+   */
+  private handPalmNormal(
+    hand: HandPoint | null, fallbackSide: 'Right' | 'Left', fingerDir: THREE.Vector3, out: THREE.Vector3
   ): THREE.Vector3 | null {
     if (!hand?.indexMcp3D || !hand?.pinkyMcp3D) return null;
     const ax = num(hand.indexMcp3D.x, 0) - num(hand.pinkyMcp3D.x, 0);
@@ -2049,14 +2060,14 @@ export class WebGLVfxEngine {
 
     this.v3.set(ax, ay, az).normalize();
     const isLeft = hand.handedness === 'Left' || (hand.handedness !== 'Right' && fallbackSide === 'Left');
-    // Right hand (mirrored): forward x (index - pinky) = palm normal -> back-of-hand is opposite.
-    // Left hand (mirrored): (index - pinky) x forward = palm normal -> back-of-hand is opposite.
+    // Right hand (mirrored): fingerDir x (index - pinky) points out of the palm.
+    // Left hand (mirrored): (index - pinky) x fingerDir points out of the palm.
     if (isLeft) {
-      out.crossVectors(forward, this.v3);
+      out.crossVectors(this.v3, fingerDir);
     } else {
-      out.crossVectors(this.v3, forward);
+      out.crossVectors(fingerDir, this.v3);
     }
-    if (out.lengthSq() < 1e-6) return null;
+    if (out.lengthSq() < 1e-6 || !Number.isFinite(out.x + out.y + out.z)) return null;
     return out.normalize();
   }
 
@@ -2099,9 +2110,12 @@ export class WebGLVfxEngine {
     const rawZ = w3 && m3
       ? ((num(m3.z, 0) - num(w3.z, 0)) * this.width) / Math.max(16, ref)
       : 0;
-    const clampedZ = clamp(rawZ, -0.55, 0.55);
+    const clampedZ = clamp(rawZ, -0.95, 0.95);
     ls.dirZ = !ls.init ? clampedZ : ls.dirZ + (clampedZ - ls.dirZ) * expo(dt, 14);
 
+    if (!Number.isFinite(ls.dirX + ls.dirY + ls.dirZ)) {
+      ls.dirX = 0; ls.dirY = 1; ls.dirZ = 0;
+    }
     return out.set(ls.dirX, ls.dirY, ls.dirZ).normalize();
   }
 
@@ -2109,9 +2123,13 @@ export class WebGLVfxEngine {
     lion: LionRig, ls: LionTrackState, px: number, py: number,
     forward: THREE.Vector3, upHint: THREE.Vector3 | null, scale: number, jawTarget: number, dt: number
   ): void {
+    if (!Number.isFinite(px + py + scale) || scale <= 0) return;
     this.handAxes(forward, upHint);
     this.mA.makeBasis(this.handX, this.handY, this.handZ);
     this.qa.setFromRotationMatrix(this.mA);
+    if (!Number.isFinite(this.qa.x + this.qa.y + this.qa.z + this.qa.w)) {
+      this.qa.identity();
+    }
 
     // Anchor the lion's mouth (local ~x=42, y=-8) directly on the palm / hilt point.
     const mouthX = 42 * scale;
@@ -2119,12 +2137,13 @@ export class WebGLVfxEngine {
     const rx = px - this.handX.x * mouthX - this.handY.x * mouthY;
     const ry = py - this.handX.y * mouthX - this.handY.y * mouthY;
     const rz = -this.handX.z * mouthX - this.handY.z * mouthY;
+    if (!Number.isFinite(rx + ry + rz)) return;
 
     lion.root.visible = true;
     lion.root.position.set(rx, ry, rz);
     lion.root.scale.setScalar(scale);
 
-    if (!ls.init) {
+    if (!ls.init || !Number.isFinite(lion.root.quaternion.x + lion.root.quaternion.y + lion.root.quaternion.z + lion.root.quaternion.w)) {
       lion.root.quaternion.copy(this.qa);
       ls.jaw = jawTarget;
       ls.init = true;
@@ -2162,53 +2181,29 @@ export class WebGLVfxEngine {
     const rh = frame.rightHand;
     const lh = frame.leftHand;
     if (swordPose) {
-      let fx: number;
-      let fy: number;
-      let rawZ: number;
-      if (state === 'WIELDING') {
-        const angle = num(frame.angle, 0);
-        fx = Math.cos(angle);
-        fy = -Math.sin(angle);
-        rawZ = num(frame.dir3D?.z, 0);
-      } else {
-        const dx = swordPose.tx - swordPose.hx;
-        const dy = swordPose.ty - swordPose.hy;
-        const l2 = Math.hypot(dx, dy);
-        if (l2 > 1e-4) {
-          fx = dx / l2;
-          fy = dy / l2;
-        } else {
-          const f2 = Math.hypot(swordPose.x.x, swordPose.x.y);
-          fx = f2 > 1e-4 ? swordPose.x.x / f2 : 1;
-          fy = f2 > 1e-4 ? swordPose.x.y / f2 : 0;
-        }
-        rawZ = num(swordPose.x.z, 0);
-      }
-      const fz = clamp(rawZ, -0.55, 0.55);
-      this.redLionState.dirX = fx;
-      this.redLionState.dirY = fy;
-      this.redLionState.dirZ = fz;
-      const fwd = this.v2.set(fx, fy, fz).normalize();
-      const up = this.handDorsalUp(rh, 'Right', fwd, this.lionUp);
-      this.updateLion(this.redLion, this.redLionState, swordPose.hx, swordPose.hy, fwd, up, lionScale, -0.4, dt);
+      // Lion bites across the hilt PERPENDICULAR to the blade (like Voltron Red Lion):
+      // snout (+X) perpendicular to swordPose.x, biased toward palm normal or camera (+Z).
+      const fingerDir = rh ? this.smoothHandForward(rh, this.redLionState, ref, dt, this.lionUp) : this.lionUp.set(0, 1, 0);
+      const palm = rh ? this.handPalmNormal(rh, 'Right', fingerDir, this.v2) : null;
+      const fwd = palm ? this.v2.copy(palm) : this.v2.copy(swordPose.z);
+      // Orthogonalize snout direction against the blade axis so the sword always sits perpendicular in the jaws
+      fwd.addScaledVector(swordPose.x, -fwd.dot(swordPose.x));
+      if (fwd.lengthSq() < 1e-4) fwd.copy(swordPose.z);
+      fwd.normalize();
+      this.updateLion(this.redLion, this.redLionState, swordPose.hx, swordPose.hy, fwd, swordPose.y, lionScale, -0.45, dt);
     } else if (state === 'READY_LOCK' && rh && rh.palmCenter) {
       const hilt = this.worldPt(frame.hiltPos, num(rh.palmCenter.x, 0), this.height - num(rh.palmCenter.y, 0));
-      const angle = num(frame.angle, 0);
-      const fx = Math.cos(angle);
-      const fy = -Math.sin(angle);
-      const fz = clamp(num(frame.dir3D?.z, 0), -0.55, 0.55);
-      this.redLionState.dirX = fx;
-      this.redLionState.dirY = fy;
-      this.redLionState.dirZ = fz;
-      const fwd = this.v2.set(fx, fy, fz).normalize();
-      const up = this.handDorsalUp(rh, 'Right', fwd, this.lionUp);
-      this.updateLion(this.redLion, this.redLionState, hilt.x, hilt.y, fwd, up, lionScale, jawOpen, dt);
+      const fingerDir = this.smoothHandForward(rh, this.redLionState, ref, dt, this.lionUp);
+      const palm = this.handPalmNormal(rh, 'Right', fingerDir, this.v2);
+      const fwd = palm ?? this.v2.set(0, 0, 1);
+      this.updateLion(this.redLion, this.redLionState, hilt.x, hilt.y, fwd, fingerDir, lionScale, jawOpen, dt);
     } else if (rh && rh.palmCenter) {
       const px = num(rh.palmCenter.x, 0);
       const py = this.height - num(rh.palmCenter.y, 0);
-      const fwd = this.smoothHandForward(rh, this.redLionState, ref, dt, this.v2);
-      const up = this.handDorsalUp(rh, 'Right', fwd, this.lionUp);
-      this.updateLion(this.redLion, this.redLionState, px, py, fwd, up, lionScale, jawOpen, dt);
+      const fingerDir = this.smoothHandForward(rh, this.redLionState, ref, dt, this.lionUp);
+      const palm = this.handPalmNormal(rh, 'Right', fingerDir, this.v2);
+      const fwd = palm ?? fingerDir;
+      this.updateLion(this.redLion, this.redLionState, px, py, fwd, palm ? fingerDir : null, lionScale, jawOpen, dt);
     } else {
       this.redLion.root.visible = false;
       this.redLionState.init = false;
@@ -2217,9 +2212,10 @@ export class WebGLVfxEngine {
     if (lh && lh.palmCenter) {
       const px = num(lh.palmCenter.x, 0);
       const py = this.height - num(lh.palmCenter.y, 0);
-      const fwd = this.smoothHandForward(lh, this.greenLionState, ref, dt, this.v2);
-      const up = this.handDorsalUp(lh, 'Left', fwd, this.lionUp);
-      this.updateLion(this.greenLion, this.greenLionState, px, py, fwd, up, lionScale, jawOpen, dt);
+      const fingerDir = this.smoothHandForward(lh, this.greenLionState, ref, dt, this.lionUp);
+      const palm = this.handPalmNormal(lh, 'Left', fingerDir, this.v2);
+      const fwd = palm ?? fingerDir;
+      this.updateLion(this.greenLion, this.greenLionState, px, py, fwd, palm ? fingerDir : null, lionScale, jawOpen, dt);
     } else {
       this.greenLion.root.visible = false;
       this.greenLionState.init = false;
