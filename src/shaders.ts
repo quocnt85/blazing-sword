@@ -227,15 +227,18 @@ export const TRAIL_FRAG = /* glsl */ `
 
   void main() {
     float fresh = 1.0 - vUv.y;
-    float ageFade = pow(max(0.0, fresh), 1.2);
+    float ageFade = pow(max(0.0, fresh), 2.2) * smoothstep(0.0, 0.05, vUv.y + 0.015);
     float across = smoothstep(0.0, 1.0, vUv.x);
-    float edge = smoothstep(0.0, 0.12, vUv.x);
+    // Soften both inner hilt side and outer tip edge so the ribbon never reads as a hard flat fan
+    float innerEdge = smoothstep(0.0, 0.28, vUv.x);
+    float outerEdge = 1.0 - smoothstep(0.82, 1.0, vUv.x);
+    float edge = innerEdge * outerEdge;
 
-    vec3 col = mix(uSecondary, uPrimary, pow(across, 0.8)) * (0.55 + across * 1.1);
-    col += vec3(1.0) * pow(across, 5.0) * pow(fresh, 3.0) * 0.6;
+    vec3 col = mix(uSecondary, uPrimary, pow(across, 1.2)) * (0.35 + across * 0.95);
+    col += vec3(1.0) * pow(across, 4.5) * pow(fresh, 3.2) * 0.45;
 
     col *= ageFade * edge * uOpacity;
-    gl_FragColor = vec4(col, 1.0);
+    gl_FragColor = vec4(col, 0.0);
   }
 `;
 
