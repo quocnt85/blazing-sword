@@ -19,7 +19,7 @@ import {
 } from './shaders';
 import { RibbonBatch, glowBlending, makeRibbonMaterial } from './vfx/ribbons';
 import { SparkSystem } from './vfx/particles';
-import { LionRig, buildMechaLion } from './vfx/lion';
+import { LionRig, buildMechaLion, loadLionGltfIntoRig } from './vfx/lion';
 import { RobeastSystem } from './vfx/robeast';
 
 const TRAIL_BUF = 64;
@@ -490,6 +490,9 @@ export class WebGLVfxEngine {
     this.redLion.root.visible = false;
     this.greenLion.root.visible = false;
     this.scene.add(this.redLion.root, this.greenLion.root);
+    // Load custom glTF/GLB lion heads when present in public/models/, silently keeping fallback otherwise
+    void loadLionGltfIntoRig(this.redLion, ['/models/red-lion.glb', '/models/lion.glb'], 0xd8201a);
+    void loadLionGltfIntoRig(this.greenLion, ['/models/green-lion.glb', '/models/lion.glb'], 0x1aa34a);
 
     // ---- sparks and lightning as thick ribbons ----
     this.sparkMat = makeRibbonMaterial(2.6);
@@ -2153,7 +2156,7 @@ export class WebGLVfxEngine {
       this.smoothLionScale += (targetScale - this.smoothLionScale) * expo(dt, 8);
     }
     const lionScale = this.smoothLionScale;
-    const jawOpen = roaring ? -0.5 : -0.06;
+    const jawOpen = roaring ? -0.78 : -0.14;
 
     // red = sword hand
     const rh = frame.rightHand;
@@ -2187,7 +2190,7 @@ export class WebGLVfxEngine {
       this.redLionState.dirZ = fz;
       const fwd = this.v2.set(fx, fy, fz).normalize();
       const up = this.handDorsalUp(rh, 'Right', fwd, this.lionUp);
-      this.updateLion(this.redLion, this.redLionState, swordPose.hx, swordPose.hy, fwd, up, lionScale, -0.22, dt);
+      this.updateLion(this.redLion, this.redLionState, swordPose.hx, swordPose.hy, fwd, up, lionScale, -0.4, dt);
     } else if (state === 'READY_LOCK' && rh && rh.palmCenter) {
       const hilt = this.worldPt(frame.hiltPos, num(rh.palmCenter.x, 0), this.height - num(rh.palmCenter.y, 0));
       const angle = num(frame.angle, 0);
