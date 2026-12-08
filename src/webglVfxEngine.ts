@@ -1679,7 +1679,7 @@ export class WebGLVfxEngine {
       return;
     }
     this.trailMesh.visible = true;
-    this.trailMat.uniforms.uOpacity.value = 0.12 + 0.3 * this.trailK;
+    this.trailMat.uniforms.uOpacity.value = 0.06 + 0.22 * this.trailK;
 
     const n = this.trailCount;
     const tmp = this.trailTmp;
